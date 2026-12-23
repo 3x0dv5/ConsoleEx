@@ -210,7 +210,7 @@ namespace SharpConsoleUI.Drivers
 			{
 				// Unix: avoid ALL Console.* calls to prevent ConsolePal initialization
 				SuppressUnixSignal(SigInt);
-				SuppressUnixSignal(SigTstp);
+				SuppressUnixSignal(SuspendSignal(OperatingSystem.IsLinux()));
 			}
 
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
@@ -236,7 +236,20 @@ namespace SharpConsoleUI.Drivers
 
 						// Best-effort: a console that refuses VT input still renders, it just loses
 						// the richer input encoding. Refusing to start would be worse.
-						SetConsoleMode(_inputHandle, mode);
+						//
+						// Whether it took is worth knowing rather than guessing: with VT input OFF
+						// the console reports ControlKeyState itself and Ctrl+Shift+letter works
+						// through the legacy path, while with it ON that state is zeroed and only
+						// win32-input-mode can carry the modifier. Two different mechanisms behind
+						// the same outcome, so the flag is recorded for diagnostics.
+						VirtualTerminalInputEnabled = SetConsoleMode(_inputHandle, mode)
+							&& GetConsoleMode(_inputHandle, out uint after)
+							&& (after & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0;
+					}
+					else
+					{
+						VirtualTerminalInputEnabled = true;
+						SetConsoleMode(_inputHandle, mode); // the mouse still has to be asked for
 					}
 				}
 
@@ -248,9 +261,10 @@ namespace SharpConsoleUI.Drivers
 					_originalOutputConsoleMode = mode;
 					_outputModeCaptured = true;
 
-					if ((mode & (ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN)) < DISABLE_NEWLINE_AUTO_RETURN)
+					const uint needed = ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+					if ((mode & needed) != needed)
 					{
-						mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN;
+						mode |= needed;
 						SetConsoleMode(_outputHandle, mode);
 					}
 				}
@@ -294,6 +308,12 @@ namespace SharpConsoleUI.Drivers
 
 		/// <inheritdoc/>
 		public event EventHandler<string>? Paste;
+
+		/// <inheritdoc />
+		public event EventHandler<UnrecognizedInputEventArgs>? UnrecognizedInput;
+
+		/// <inheritdoc/>
+		public event EventHandler<Core.TerminalFocusEventArgs>? FocusChanged;
 
 		/// <inheritdoc/>
 		public event IConsoleDriver.MouseEventHandler? MouseEvent;
@@ -408,9 +428,10 @@ namespace SharpConsoleUI.Drivers
 		public void Start()
 		{
 			var log = _consoleWindowSystem?.LogService;
-			log?.LogInfo(
-				$"NetConsoleDriver.Start() entered (OS={RuntimeInformation.OSDescription}, Arch={RuntimeInformation.ProcessArchitecture}, RenderMode={RenderMode})",
-				"Driver");
+			if (log?.IsLevelEnabled(Logging.LogLevel.Debug) == true)
+				log.LogDebug(
+					$"Driver starting (OS={RuntimeInformation.OSDescription}, Arch={RuntimeInformation.ProcessArchitecture}, RenderMode={RenderMode})",
+					"Driver");
 
 			// Unix always uses raw mode to bypass ConsolePal
 			bool isUnix = !RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
@@ -419,7 +440,6 @@ namespace SharpConsoleUI.Drivers
 			// Enter raw mode before creating console buffer (so ioctl is available)
 			if (_useDirectAnsi)
 			{
-				log?.LogDebug("Entering raw terminal mode", "Driver");
 				if (!TerminalRawMode.EnterRawMode())
 				{
 					_useDirectAnsi = false; // Fallback to ConsolePal if raw mode fails
@@ -427,7 +447,7 @@ namespace SharpConsoleUI.Drivers
 				}
 				else
 				{
-					log?.LogInfo("Raw terminal mode active — ConsolePal bypassed on hot path", "Driver");
+					log?.LogDebug("Raw terminal mode active — ConsolePal bypassed on hot path", "Driver");
 				}
 			}
 
@@ -436,11 +456,12 @@ namespace SharpConsoleUI.Drivers
 			if (sizeSubstituted)
 				log?.LogWarning($"No usable terminal size reported; using the {TerminalRawMode.DefaultWindowWidth}x{TerminalRawMode.DefaultWindowHeight} default.", "Driver");
 			_lastSizeSubstituted = sizeSubstituted;
-			log?.LogInfo($"Terminal size: {screenSize.Width}x{screenSize.Height}", "Driver");
+			log?.LogDebug($"Terminal size: {screenSize.Width}x{screenSize.Height}", "Driver");
 
 			if (RenderMode.Buffer == RenderMode)
 			{
 				_consoleBuffer = new ConsoleBuffer(screenSize.Width, screenSize.Height, _consoleWindowSystem?.Options, _consoleLock);
+				_consoleBuffer.SynchronizedOutput = Options.SynchronizedOutput;
 
 				// Connect diagnostics if enabled
 				if (_consoleWindowSystem?.RenderingDiagnostics != null)
@@ -467,7 +488,6 @@ namespace SharpConsoleUI.Drivers
 			// Provides clean slate and separates our output from the main screen
 			if (_useDirectAnsi)
 			{
-				log?.LogDebug("Entering alternate screen buffer", "Driver");
 				WriteOutput("\x1b[?1049h");
 			}
 
@@ -480,6 +500,21 @@ namespace SharpConsoleUI.Drivers
 			WriteOutput("\x1b[?1002h");  // Enable button event tracking (drag mode)
 			WriteOutput("\x1b[?1003h");  // Enable any event mouse (motion tracking)
 
+			// win32-input-mode: ask the terminal to report the raw console key record instead of
+			// translating it to legacy ANSI. Windows only, because it is a Windows console protocol.
+			//
+			// This is the ONLY way to tell Ctrl+Shift+O from Ctrl+O there: conhost zeroes
+			// ControlKeyState on the legacy path once ENABLE_VIRTUAL_TERMINAL_INPUT is set, and the
+			// control byte 0x0F is identical for both chords (issue #95).
+			//
+			// Nothing is probed, and nothing depends on the answer. Windows Terminal and WezTerm
+			// honour it, and so does classic conhost on Windows 11 - measured with KeyProbe under
+			// conhost.exe itself, VT input ON, Ctrl+O and Ctrl+Shift+O distinct. A terminal that
+			// ignores it simply keeps sending what it sent before, which the parser still decodes.
+			// The fallback is therefore the ABSENCE of a change rather than a second code path.
+			if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+				WriteOutput("\x1b[?9001h");
+
 			// Disable autowrap to prevent terminal scroll when writing to bottom-right corner
 			WriteOutput("\x1b[?7l");
 
@@ -487,11 +522,19 @@ namespace SharpConsoleUI.Drivers
 			// (recognized via ESC[200~ .. ESC[201~) instead of key-by-key.
 			WriteOutput("\x1b[?2004h");
 
+			// Focus reporting, only when asked for and only where the reader decodes it.
+			bool reportFocus = Options.ReportFocus && _useDirectAnsi;
+			if (reportFocus)
+				WriteOutput("\x1b[?1004h");
+
+			// The kitty keyboard protocol, if asked for (Unix only: the Windows path decodes
+			// win32-input-mode instead). Pushed, so stopping pops exactly what was pushed.
+			if (_useDirectAnsi && Options.KeyboardEnableSequence is { } keyboardOn)
+				WriteOutput(keyboardOn);
+
 			// Probe terminal VS16 widening support before input loops start.
 			// Uses DSR cursor position query to measure actual emoji width.
-			log?.LogDebug("Probing terminal capabilities (VS16 emoji widening)", "Driver");
 			ProbeTerminalCapabilities();
-			log?.LogDebug("Terminal capability probe complete", "Driver");
 
 			// Detect SSH / tmux / screen for clipboard (OSC 52) decisions, and wire the emitter
 			// so ClipboardHelper can route OSC 52 through this driver's locked output.
@@ -504,7 +547,6 @@ namespace SharpConsoleUI.Drivers
 			if (_useDirectAnsi)
 			{
 				// Unix: use raw /dev/tty reader — zero ConsolePal on hot path
-				log?.LogDebug("Starting raw /dev/tty input reader", "Driver");
 				_rawInputCts = new CancellationTokenSource();
 				var ttyStream = TerminalRawMode.TtyInputStream;
 				if (ttyStream == null)
@@ -513,7 +555,7 @@ namespace SharpConsoleUI.Drivers
 				}
 				if (ttyStream != null)
 				{
-					var parser = new AnsiInputParser();
+					var parser = new AnsiInputParser { ReportsFocus = reportFocus };
 					var reader = new UnixStdinReader(ttyStream, parser);
 					var cts = _rawInputCts;
 
@@ -533,10 +575,10 @@ namespace SharpConsoleUI.Drivers
 						onKey: key => KeyPressed?.Invoke(this, key),
 						onMouse: RaiseMouse,
 						onPaste: text => Paste?.Invoke(this, text),
-						continuousButtonPressedHandler: (flag, pos) =>
-						{
-							RaiseMouse(new List<MouseFlags> { flag }, pos);
-						});
+						continuousButtonPressedHandler: RepeatMouse,
+						onFocus: focused => FocusChanged?.Invoke(this, new Core.TerminalFocusEventArgs(focused)),
+						onUnknown: bytes => UnrecognizedInput?.Invoke(this, new UnrecognizedInputEventArgs(bytes)),
+						onError: LogInputHandlerFailure);
 					});
 				}
 			}
@@ -545,20 +587,15 @@ namespace SharpConsoleUI.Drivers
 				// Windows or fallback: use Console.ReadKey-based InputLoop.
 				// Note: bracketed paste (and thus the Paste event) is produced only by the
 				// Unix raw-mode stdin reader above; this Console.ReadKey path never raises Paste.
-				log?.LogDebug("Starting Console.ReadKey input loop", "Driver");
-				var inputTask = Task.Run(InputLoop);
+				var inputTask = Task.Run(() => RunDriverLoop("Input", InputLoop));
 			}
 
-			var resizeTask = Task.Run(ResizeLoop);
-			log?.LogInfo("NetConsoleDriver.Start() complete — input and resize loops running", "Driver");
+			var resizeTask = Task.Run(() => RunDriverLoop("Resize", ResizeLoop));
 		}
 
 		/// <inheritdoc/>
 		public void Stop()
 		{
-			var log = _consoleWindowSystem?.LogService;
-			log?.LogInfo("NetConsoleDriver.Stop() entered", "Driver");
-
 			_running = false;
 
 			// Cancel raw input reader if active
@@ -575,6 +612,10 @@ namespace SharpConsoleUI.Drivers
 			_unixReader = null;
 
 			bool wasDirectAnsi = _useDirectAnsi;
+
+			// Give the shell back its title, pointer and cursor while output still goes to the terminal.
+			RestoreTitleAndPointer();
+			ResetCursorShape();
 
 			// Write cleanup sequences BEFORE restoring terminal (while raw write still works)
 			if (_useDirectAnsi)
@@ -593,6 +634,12 @@ namespace SharpConsoleUI.Drivers
 				TerminalRawMode.WriteStdout("\x1b[0m");    // Reset ANSI attributes
 				TerminalRawMode.WriteStdout("\x1b[?25h");  // Make cursor visible
 				TerminalRawMode.WriteStdout("\x1b[?2004l"); // Disable bracketed paste
+				TerminalRawMode.WriteStdout("\x1b[?1004l"); // Disable focus reporting
+															// Leaving win32-input-mode on would hand the user's shell a key encoding it does
+															// not speak; harmless on a terminal that never honoured the request.
+				TerminalRawMode.WriteStdout("\x1b[?9001l"); // Disable win32-input-mode
+				if (Options.KeyboardDisableSequence is { } keyboardOff)
+					TerminalRawMode.WriteStdout(keyboardOff); // Pop the kitty keyboard protocol
 				TerminalRawMode.WriteStdout("\x1b[?1049l"); // Leave alternate screen buffer
 			}
 
@@ -624,6 +671,8 @@ namespace SharpConsoleUI.Drivers
 				"\x1b[?7h" +
 				"\x1b[0m" +
 				"\x1b[?25h" +
+				"\x1b[?2004l" +   // Disable bracketed paste
+				"\x1b[?9001l" +   // Disable win32-input-mode
 				"\n";
 
 			// Write to /dev/tty on Unix
@@ -655,24 +704,31 @@ namespace SharpConsoleUI.Drivers
 				Console.Error.Flush();
 			}
 
-			Console.Out.Write(cleanupSequence);
-			Console.Out.Flush();
-			Console.ResetColor();
+			// The terminal was put right above. Redirected, stdout is the application's own output, and
+			// escape codes in it end up in somebody's file.
+			bool stdoutIsTerminal = !Console.IsOutputRedirected;
+			if (stdoutIsTerminal)
+			{
+				Console.Out.Write(cleanupSequence);
+				Console.Out.Flush();
+				Console.ResetColor();
+			}
 
 			Thread.Sleep(50);
 
 			Cleanup();
 
-			Console.Clear();
+			if (stdoutIsTerminal)
+				Console.Clear();
 
 			// Restore cursor visibility on shutdown
 			SetCursorVisible(true);
-			ResetCursorShape();
+			if (stdoutIsTerminal)
+				ResetCursorShape();
 
 			// Unregister the OSC 52 emitter so a stopped driver doesn't keep a dangling delegate.
 			Helpers.ClipboardHelper.RegisterOsc52Emitter(null);
 
-			log?.LogInfo("NetConsoleDriver.Stop() complete", "Driver");
 		}
 
 		/// <inheritdoc/>
@@ -725,6 +781,65 @@ namespace SharpConsoleUI.Drivers
 		public void ResetCursorShape()
 		{
 			WriteOutput("\x1b[0 q");
+		}
+
+		/// <inheritdoc/>
+		public void WriteRaw(string sequence)
+		{
+			if (string.IsNullOrEmpty(sequence)) return;
+			lock (_consoleLock)
+			{
+				WriteOutput(sequence);
+			}
+		}
+
+		private bool _titlePushed;
+		private bool _pointerSet;
+
+		/// <inheritdoc/>
+		public void SetTitle(string? title)
+		{
+			lock (_consoleLock)
+			{
+				if (title == null)
+				{
+					if (_titlePushed)
+					{
+						WriteOutput(TerminalSequences.PopTitle);
+						_titlePushed = false;
+					}
+					return;
+				}
+
+				if (!_titlePushed)
+				{
+					WriteOutput(TerminalSequences.PushTitle);
+					_titlePushed = true;
+				}
+				WriteOutput(TerminalSequences.Title(title));
+			}
+		}
+
+		/// <inheritdoc/>
+		public void SetPointerShape(string? shape)
+		{
+			string? sequence = TerminalSequences.PointerShape(shape);
+			if (sequence == null) return;
+			lock (_consoleLock)
+			{
+				WriteOutput(sequence);
+				_pointerSet = shape != null;
+			}
+		}
+
+		private void RestoreTitleAndPointer()
+		{
+			try
+			{
+				if (_pointerSet) SetPointerShape(null);
+				if (_titlePushed) SetTitle(null);
+			}
+			catch { }
 		}
 
 		/// <inheritdoc/>
@@ -860,7 +975,7 @@ namespace SharpConsoleUI.Drivers
 		/// it must NOT bail the instant the next byte is momentarily unavailable, or a fast,
 		/// back-to-back bracketed-paste start marker (<c>ESC[200~</c>) gets split and its payload leaks
 		/// through the per-char parser and garbles (issue #42, consecutive-paste regression). Stops at
-		/// the final byte (letter / <c>~</c> / CR / Tab) so it does not consume the paste payload, and
+		/// the final byte (letter / <c>~</c> / <c>_</c> / CR / Tab) so it does not consume the paste payload, and
 		/// is bounded by <see cref="MaxAnsiSequenceChars"/>.
 		/// </summary>
 		internal static string ReadAnsiSequence(IConsoleKeySource source, List<ConsoleKeyInfo> sequence)
@@ -870,7 +985,11 @@ namespace SharpConsoleUI.Drivers
 			{
 				sequence.Add(k);
 				sb.Append(k.KeyChar);
-				if (char.IsLetter(k.KeyChar) || k.KeyChar == '~' || k.KeyChar == '\r' || k.KeyChar == '\t')
+				// '_' terminates a win32-input-mode report (ESC[Vk;Sc;Uc;Kd;Cs;Rc_), which contains
+				// no letter and no '~' — without it this reads to MaxAnsiSequenceChars on every
+				// keystroke and swallows whatever followed.
+				if (char.IsLetter(k.KeyChar) || k.KeyChar == '~' || k.KeyChar == '_'
+					|| k.KeyChar == '\r' || k.KeyChar == '\t')
 					break;
 			}
 			return sb.ToString();
@@ -893,6 +1012,20 @@ namespace SharpConsoleUI.Drivers
 		{
 			_consoleBuffer?.SetCellsFromBuffer(destX, destY, source, srcX, srcY, width, fallbackBg);
 		}
+
+		/// <summary>
+		/// Whether <c>ENABLE_VIRTUAL_TERMINAL_INPUT</c> is actually active on the console input
+		/// handle. Always <c>false</c> off Windows, where the mode does not exist.
+		/// </summary>
+		/// <remarks>
+		/// Diagnostic, not a switch: nothing branches on it. It tells apart two consoles that behave
+		/// identically from the outside. With VT input OFF the console reports
+		/// <c>ControlKeyState</c> itself, so Ctrl+Shift+letter arrives intact through the legacy
+		/// path; with it ON that state is zeroed and the modifier survives only when the terminal
+		/// honours win32-input-mode. Knowing which one is in play is the difference between a
+		/// measurement and a guess when a key behaves differently on two Windows terminals.
+		/// </remarks>
+		public bool VirtualTerminalInputEnabled { get; private set; }
 
 		/// <inheritdoc />
 		public bool SupportsKittyGraphics => TerminalCapabilities.SupportsKittyGraphics;
@@ -1007,6 +1140,8 @@ namespace SharpConsoleUI.Drivers
 		{
 			try
 			{
+				RestoreTitleAndPointer();
+
 				// Write cleanup via raw write BEFORE restoring terminal
 				if (TerminalRawMode.IsRawModeActive)
 				{
@@ -1017,6 +1152,10 @@ namespace SharpConsoleUI.Drivers
 						TerminalRawMode.WriteStdout(mouseDisable);
 						TerminalRawMode.WriteStdout("\x1b[?7h\x1b[0m\x1b[?25h");
 						TerminalRawMode.WriteStdout("\x1b[?2004l"); // Disable bracketed paste
+						TerminalRawMode.WriteStdout("\x1b[?1004l"); // Disable focus reporting
+						if (Options.KeyboardDisableSequence is { } keyboardOff)
+							TerminalRawMode.WriteStdout(keyboardOff); // Pop the kitty keyboard protocol
+						TerminalRawMode.WriteStdout("\x1b[?9001l"); // Disable win32-input-mode
 						TerminalRawMode.WriteStdout("\x1b[?1049l"); // Leave alternate screen
 					}
 					catch { }
@@ -1035,6 +1174,8 @@ namespace SharpConsoleUI.Drivers
 					"\x1b[?7h" +
 					"\x1b[0m" +
 					"\x1b[?25h" +
+					"\x1b[?2004l" +   // Disable bracketed paste
+					"\x1b[?9001l" +   // Disable win32-input-mode
 					"\n";
 
 				// Write to /dev/tty on Unix
@@ -1066,13 +1207,18 @@ namespace SharpConsoleUI.Drivers
 					Console.Error.Flush();
 				}
 
-				Console.Out.Write(cleanupSequence);
-				Console.Out.Flush();
-				Console.ResetColor();
+				if (!Console.IsOutputRedirected)
+				{
+					Console.Out.Write(cleanupSequence);
+					Console.Out.Flush();
+					Console.ResetColor();
 
-				try { Console.Out.Write("\x1b[?25h"); Console.Out.Flush(); } catch { }
+					try { Console.Out.Write("\x1b[?25h"); Console.Out.Flush(); } catch { }
+				}
 
 				Thread.Sleep(50);
+
+				Cleanup(); // Windows: the console modes the shell had
 			}
 			catch
 			{
@@ -1087,16 +1233,30 @@ namespace SharpConsoleUI.Drivers
 		/// </summary>
 		/// <summary>Counts mouse events being dispatched right now.</summary>
 		/// <remarks>
-		/// Dispatch is synchronous and happens on whichever thread raised the
-		/// event, so a handler can be running while another thread asks whether
-		/// the system has finished reacting. Without this, "no input is queued"
-		/// reads as settled at a moment when a control is halfway through
-		/// handling a click.
+		/// Raising it is synchronous. The window system only queues the event, so what
+		/// is counted here is the raising and any other subscriber's handler; the work
+		/// a control does is counted where it is done, on the UI thread.
 		/// </remarks>
 		private readonly Core.WorkInFlight _mouseDispatch = new();
 
 		/// <summary>Whether a mouse handler is running on any thread.</summary>
 		public bool IsDispatchingMouse => _mouseDispatch.IsRunning;
+
+		private void LogInputHandlerFailure(Exception ex) =>
+			_consoleWindowSystem?.LogService?.LogError($"Input handler threw: {ex.Message}", ex, "Driver");
+
+		/// <summary>
+		/// Records a failure in a driver loop and says whether the loop should carry on.
+		/// </summary>
+		/// <param name="ex">What was thrown.</param>
+		/// <param name="loop">Which loop, for the log.</param>
+		/// <param name="consecutiveFailures">Failures since the loop last completed a pass.</param>
+		private bool SurvivesLoopFailure(Exception ex, string loop, ref int consecutiveFailures)
+		{
+			consecutiveFailures++;
+			_consoleWindowSystem?.LogService?.LogError($"{loop} loop failed: {ex.Message}", ex, "Driver");
+			return consecutiveFailures < Configuration.SystemDefaults.MaxConsecutiveDriverLoopFailures;
+		}
 
 		/// <summary>
 		/// Raises <see cref="MouseEvent"/>, counting the dispatch while it runs.
@@ -1110,7 +1270,26 @@ namespace SharpConsoleUI.Drivers
 		/// </remarks>
 		private void RaiseMouse(List<MouseFlags> flags, Point position)
 		{
-			_mouseDispatch.While(() => MouseEvent?.Invoke(this, flags, position));
+			// A subscriber of the driver's own event runs here, on the only thread reading the terminal
+			// (or on the auto-repeat's). If it throws it loses its own event, not all input after it.
+			try
+			{
+				_mouseDispatch.While(() => MouseEvent?.Invoke(this, flags, position));
+			}
+			catch (Exception ex)
+			{
+				LogInputHandlerFailure(ex);
+			}
+		}
+
+		/// <summary>
+		/// Raises the press of a button that is still held, unless mouse input is already waiting. Repeats
+		/// that queued up behind a busy application would go on after the button had been let go.
+		/// </summary>
+		internal void RepeatMouse(MouseFlags button, Point position)
+		{
+			if (_consoleWindowSystem?.InputStateService.HasPendingMouse == true) return;
+			RaiseMouse(new List<MouseFlags> { button }, position);
 		}
 
 		private void WriteOutput(string text)
@@ -1145,7 +1324,8 @@ namespace SharpConsoleUI.Drivers
 
 					TerminalCapabilities.Probe(
 						write: text => TerminalRawMode.WriteStdout(text),
-						readByte: () => TerminalRawMode.ReadByteWithTimeout(150));
+						readByte: () => TerminalRawMode.ReadByteWithTimeout(150),
+						overrides: Options.Capabilities);
 				}
 
 				_consoleWindowSystem?.LogService?.Log(
@@ -1181,7 +1361,15 @@ namespace SharpConsoleUI.Drivers
 
 		// Unix signal constants for direct suppression via libc signal()
 		private const int SigInt = 2;     // Ctrl+C
-		private const int SigTstp = 20;   // Ctrl+Z
+		private const int SigTstpLinux = 20; // Ctrl+Z
+		private const int SigTstpBsd = 18;   // Ctrl+Z on macOS and the BSDs, where 20 is SIGCHLD
+
+		/// <summary>The number SIGTSTP has on this platform.</summary>
+		/// <remarks>
+		/// Ignoring 20 on macOS ignored SIGCHLD, which breaks waiting for child processes, and left
+		/// Ctrl+Z suspending the application.
+		/// </remarks>
+		internal static int SuspendSignal(bool isLinux) => isLinux ? SigTstpLinux : SigTstpBsd;
 
 		private static void SuppressUnixSignal(int signum)
 		{
@@ -1292,7 +1480,33 @@ namespace SharpConsoleUI.Drivers
 			return handle;
 		}
 
-		private void InputLoop()
+		/// <summary>Runs a driver loop until the driver stops, resuming it after a failure.</summary>
+		/// <remarks>
+		/// These loops call application handlers and the console, and both can throw. Unguarded, one
+		/// exception ended the loop's task unobserved: the application kept painting and never
+		/// received another key, or never noticed another resize.
+		/// </remarks>
+		private void RunDriverLoop(string name, DriverLoop loop)
+		{
+			int consecutiveFailures = 0;
+			while (_running)
+			{
+				try
+				{
+					loop(ref consecutiveFailures);
+				}
+				catch (Exception ex)
+				{
+					if (!_running || !SurvivesLoopFailure(ex, name, ref consecutiveFailures)) return;
+					Thread.Sleep(Configuration.SystemDefaults.DriverLoopRetryDelayMs);
+				}
+			}
+		}
+
+		/// <summary>A loop body, which clears the failure count each time it completes a pass.</summary>
+		private delegate void DriverLoop(ref int consecutiveFailures);
+
+		private void InputLoop(ref int consecutiveFailures)
 		{
 			while (_running == true)
 			{
@@ -1322,21 +1536,9 @@ namespace SharpConsoleUI.Drivers
 						}
 
 						// Map control characters
-						if (key.KeyChar >= '\u0001' && key.KeyChar <= '\u001A' && key.KeyChar != '\t' && key.KeyChar != '\r')
+						if (IsControlLetter(key.KeyChar))
 						{
-							// Convert control character to corresponding letter (A-Z)
-							char baseChar = (char)(key.KeyChar + 'A' - 1);
-
-							// Create new ConsoleKeyInfo with the mapped key
-							var mappedKey = new ConsoleKeyInfo(
-								key.KeyChar,  // Keep original control character
-								(ConsoleKey)baseChar, // Map to corresponding letter's ConsoleKey
-								false,  // shift
-								false,  // alt
-								true    // ctrl
-							);
-
-							KeyPressed?.Invoke(this, mappedKey);
+							KeyPressed?.Invoke(this, BuildControlCharKey(key));
 							continue;
 						}
 
@@ -1389,6 +1591,21 @@ namespace SharpConsoleUI.Drivers
 										continue;
 									}
 
+									// win32-input-mode report (ESC[Vk;Sc;Uc;Kd;Cs;Rc_). Once the terminal honours
+									// ?9001h EVERY keystroke arrives this way, so it must be decoded here too, not
+									// only in AnsiInputParser — falling through to MapAnsiToConsoleKeyInfo drops
+									// them all and no key reaches the application.
+									if (ansiSequence.Length > 0 && ansiSequence[ansiSequence.Length - 1] == '_')
+									{
+										if (Input.AnsiInputParser.TryDecodeWin32Input(
+												ansiSequence.ToString(0, ansiSequence.Length - 1), out ConsoleKeyInfo? win32Key)
+											&& win32Key.HasValue)
+										{
+											KeyPressed?.Invoke(this, win32Key.Value);
+										}
+										continue;
+									}
+
 									// Check if this is a SGR mouse sequence (format: ESC[<button;x;y M/m)
 									if (ansiSequence.ToString().StartsWith("<") && (ansiSequence.ToString().EndsWith("M") || ansiSequence.ToString().EndsWith("m")))
 									{
@@ -1399,11 +1616,7 @@ namespace SharpConsoleUI.Drivers
 										// Use SequenceHelper for SGR mouse parsing (supports unlimited coordinates)
 										// Provide proper continuous button press handler for drag operations
 										SequenceHelper.GetMouse(consoleKeyInfoSequence.ToArray(), out List<MouseFlags> mouseFlags, out Point pos,
-											(flags, position) =>
-											{
-												// Handle continuous mouse events (drag operations)
-												RaiseMouse(new List<MouseFlags> { flags }, position);
-											});
+											RepeatMouse);
 										if (mouseFlags.Count > 0)
 										{
 											RaiseMouse(mouseFlags, pos);
@@ -1443,8 +1656,66 @@ namespace SharpConsoleUI.Drivers
 						}
 					}
 				} // End lock(_consoleLock) - all Console I/O now protected
+				consecutiveFailures = 0;
 				Thread.Sleep(10);
 			}
+		}
+
+		/// <summary>
+		/// Whether a character is Ctrl+letter. Backspace, Tab and Enter share that range but are keys of
+		/// their own.
+		/// </summary>
+		internal static bool IsControlLetter(char c) =>
+			c >= '\u0001' && c <= '\u001A' && c is not ('\b' or '\t' or '\r');
+
+		/// <summary>
+		/// Builds the Ctrl+letter event for a control character (0x01-0x1A), keeping the modifiers the
+		/// console reported alongside it.
+		/// </summary>
+		/// <param name="key">The key as the console delivered it, carrying a control character.</param>
+		/// <remarks>
+		/// A control code carries no case: Ctrl+O and Ctrl+Shift+O both arrive as 0x0F. The Shift that
+		/// distinguishes them is in the key record, not the character, so it is read from there rather
+		/// than inferred. This previously hardcoded every modifier, which collapsed the two keystrokes
+		/// into one <c>(Control, O)</c> event -- a shortcut registered for Ctrl+O then also fired on
+		/// Ctrl+Shift+O, and a separate Ctrl+Shift+O binding could never be reached (issue #95).
+		///
+		/// <para>Unlike the printable path, nothing is guessed here. <see cref="NormalizeKey"/>
+		/// deliberately does NOT infer Shift from an uppercase character, because that is wrong for a
+		/// key with no case (<c>5</c> versus <c>%</c>); this method only passes through what the
+		/// record already states, so an absent modifier stays absent.</para>
+		///
+		/// <para><b>This is necessary but not sufficient under VT input.</b> conhost zeroes
+		/// <c>ControlKeyState</c> on every key record once <c>ENABLE_VIRTUAL_TERMINAL_INPUT</c> is
+		/// set - the same limitation <see cref="NormalizeKey"/> documents for Shift+letter - so under
+		/// VT input the Shift read here is always absent and Ctrl+Shift+O arrives as Ctrl+O.
+		/// Preserving it fixes the VT-input-off case and is where the modifier must survive if it
+		/// survives at all. Recovering it under VT input needs <c>win32-input-mode</c>, which the
+		/// driver now requests (<c>CSI ?9001h</c>) and which Windows Terminal, WezTerm and Windows 11
+		/// conhost all honour - keys then arrive as win32 reports and never reach this method. Only
+		/// on a terminal that ignores the request does this path still run under VT input, and there
+		/// the two chords stay indistinguishable. Unix cannot distinguish them at all without an
+		/// extended protocol - see AnsiInputParser's Ctrl+Letter branch.</para>
+		///
+		/// <para>Control is asserted rather than copied: a 0x01-0x1A character IS the Ctrl+letter
+		/// encoding, which is what reaching this path means, and some terminals report the character
+		/// without the modifier flag.</para>
+		///
+		/// <para>The raw control character is preserved, because the terminal and VT100 paths consume
+		/// it.</para>
+		/// </remarks>
+		internal static ConsoleKeyInfo BuildControlCharKey(ConsoleKeyInfo key)
+		{
+			// Convert control character to corresponding letter (A-Z): 0x01 -> A, 0x1A -> Z.
+			char baseChar = (char)(key.KeyChar + 'A' - 1);
+
+			return new ConsoleKeyInfo(
+				key.KeyChar,            // Keep original control character
+				(ConsoleKey)baseChar,   // Map to corresponding letter's ConsoleKey
+				(key.Modifiers & ConsoleModifiers.Shift) != 0,
+				(key.Modifiers & ConsoleModifiers.Alt) != 0,
+				true                    // a 0x01-0x1A character is Ctrl+letter by definition
+			);
 		}
 
 		/// <summary>
@@ -1503,9 +1774,11 @@ namespace SharpConsoleUI.Drivers
 		/// returned unchanged, and <see cref="ConsoleKeyInfo.KeyChar"/> and the modifiers are always
 		/// preserved — the raw character is what the CJK and bracketed-paste paths depend on (issue #42).</para>
 		///
-		/// <para><b>Known limitation — Shift is not reported under VT input on Windows.</b> conhost
+		/// <para><b>Known limitation — Shift is not reported on the legacy VT input path.</b> conhost
 		/// drops <c>SHIFT_PRESSED</c> before the driver ever sees the record, so Shift+W arrives as
-		/// <c>KeyChar='W'</c> with no Shift modifier:</para>
+		/// <c>KeyChar='W'</c> with no Shift modifier. Terminals that honour win32-input-mode (Windows
+		/// Terminal, WezTerm, Windows 11 conhost) deliver keys as win32 reports instead and do not
+		/// reach this method; the limitation remains for a terminal that ignores the request:</para>
 		/// <code>
 		/// VT off : Key=W(87)   Mods=Shift  KeyChar=0x57
 		/// VT on  : Key=W(87)   Mods=None   KeyChar=0x57
@@ -1534,11 +1807,15 @@ namespace SharpConsoleUI.Drivers
 				(key.Modifiers & ConsoleModifiers.Control) != 0);
 		}
 
-		private (ConsoleKeyInfo? consoleKeyInfo, bool isMouse) MapAnsiToConsoleKeyInfo(string ansiSequence, List<ConsoleKeyInfo> consoleKeyInfoSequence)
+		internal (ConsoleKeyInfo? consoleKeyInfo, bool isMouse) MapAnsiToConsoleKeyInfo(string ansiSequence, List<ConsoleKeyInfo> consoleKeyInfoSequence)
 		{
 			bool shift = false;
 			bool alt = false;
 			bool ctrl = false;
+
+			// ESC [ with nothing after it: the read timed out or the terminal sent a fragment.
+			if (ansiSequence.Length == 0)
+				return (null, false);
 
 			string originalSequence = ansiSequence;
 
@@ -1706,7 +1983,7 @@ namespace SharpConsoleUI.Drivers
 			return true;
 		}
 
-		private void ResizeLoop()
+		private void ResizeLoop(ref int consecutiveFailures)
 		{
 			while (_running == true)
 			{
@@ -1720,33 +1997,47 @@ namespace SharpConsoleUI.Drivers
 				}
 				if (currentSize.Width != _lastConsoleWidth || currentSize.Height != _lastConsoleHeight)
 				{
-					if (RenderMode.Buffer == RenderMode)
-					{
-						_consoleBuffer!.Lock = true;
-						long carried = _consoleBuffer.FrameNumber;
-						_consoleBuffer = new ConsoleBuffer(currentSize.Width, currentSize.Height, _consoleWindowSystem?.Options, _consoleLock);
-
-						// Keep the frame count monotonic across the rebuild, or a client
-						// tracking it would be told the screen went backwards and wait
-						// forever for a frame number it had already passed.
-						_consoleBuffer.ResumeFrameNumberFrom(carried);
-
-						// Connect diagnostics if enabled
-						if (_consoleWindowSystem?.RenderingDiagnostics != null)
-						{
-							_consoleBuffer.Diagnostics = _consoleWindowSystem.RenderingDiagnostics;
-						}
-
-						_consoleBuffer.Lock = false;
-					}
-
-					ScreenResized?.Invoke(this, currentSize);
-
+					// Recorded before the handlers run, so one that throws is not called again for the
+					// same resize on every pass.
 					_lastConsoleWidth = currentSize.Width;
 					_lastConsoleHeight = currentSize.Height;
+
+					// This thread only watches. The buffer and the windows change on the thread that
+					// paints them, or a frame could be drawn half in one size and half in the other.
+					if (_consoleWindowSystem is { } system)
+						system.RunOnUIThread(() => ApplyResize(currentSize), "resize");
+					else
+						ApplyResize(currentSize);
 				}
+				consecutiveFailures = 0;
 				Thread.Sleep(50);
 			}
+		}
+
+		private void ApplyResize(Size currentSize)
+		{
+			if (RenderMode.Buffer == RenderMode)
+			{
+				_consoleBuffer!.Lock = true;
+				long carried = _consoleBuffer.FrameNumber;
+				_consoleBuffer = new ConsoleBuffer(currentSize.Width, currentSize.Height, _consoleWindowSystem?.Options, _consoleLock);
+				_consoleBuffer.SynchronizedOutput = Options.SynchronizedOutput;
+
+				// Keep the frame count monotonic across the rebuild, or a client
+				// tracking it would be told the screen went backwards and wait
+				// forever for a frame number it had already passed.
+				_consoleBuffer.ResumeFrameNumberFrom(carried);
+
+				// Connect diagnostics if enabled
+				if (_consoleWindowSystem?.RenderingDiagnostics != null)
+				{
+					_consoleBuffer.Diagnostics = _consoleWindowSystem.RenderingDiagnostics;
+				}
+
+				_consoleBuffer.Lock = false;
+			}
+
+			ScreenResized?.Invoke(this, currentSize);
 		}
 	}
 }

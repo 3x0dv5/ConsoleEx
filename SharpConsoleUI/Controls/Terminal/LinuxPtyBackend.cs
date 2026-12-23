@@ -41,6 +41,14 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 	private int _disposed = 0;
 	private int _shutdownBegun = 0;
 
+	// Ends a pending wait in Read when shutdown begins. Signalled and closed under the lock, so a late
+	// signal cannot land on a descriptor the OS has already handed out again.
+	private readonly object _wakeLock = new();
+	private int _wakeFd = PtyNative.CreateWakeFd();
+
+	// Used by the read thread only.
+	private long? _lastWordsUntil;
+
 	/// <summary>
 	/// Overrides the executable re-run in shim mode, which is normally this process itself.
 	/// <para>
@@ -56,10 +64,8 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 	public LinuxPtyBackend(string exe, string[]? args, int rows, int cols, string? workingDirectory = null, ILogService? logService = null)
 	{
 		_log = logService;
-		_log?.LogInfo($"LinuxPtyBackend: opening PTY ({rows}x{cols}) for exe='{exe}' cwd='{workingDirectory ?? "(inherit)"}'", "PTY");
 
 		(_masterFd, int slave) = PtyNative.Open(rows, cols);
-		_log?.LogDebug($"LinuxPtyBackend: openpty master={_masterFd} slave={slave}", "PTY");
 
 		// Spawn this same executable as the shim: --pty-shim <slave> <exe> [args]
 		var shimArgs = new List<string> { "--pty-shim", slave.ToString(), exe };
@@ -75,7 +81,7 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 		_shimProc = Process.Start(psi) ?? throw new InvalidOperationException("PTY shim failed to start");
 		_childPid = _shimProc.Id;
 		PtyNative.close(slave);  // parent closes its copy of the slave fd
-		_log?.LogInfo($"LinuxPtyBackend: shim spawned, childPid={_childPid}", "PTY");
+		_log?.LogDebug($"LinuxPtyBackend: shim spawned, childPid={_childPid}", "PTY");
 	}
 
 	public int ChildProcessId => _childPid;
@@ -92,6 +98,9 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 	private int _exitCode;
 	private int _exitCodeSet;
 
+	/// <summary>How long a child told to hang up may go on writing before the session is called over.</summary>
+	private const int LastWordsMs = 1000;
+
 	/// <summary>How long SIGHUP is given to end the child before SIGKILL follows.</summary>
 	private const int GracefulExitMs = 200;
 
@@ -102,6 +111,20 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 	{
 		int fd = Volatile.Read(ref _masterFd);
 		if (fd < 0) return 0;
+
+		// A blocked read wakes only when everything holding the terminal lets go of it, and a child that
+		// ignores the hang-up never does. So the wait can be ended by BeginShutdown as well.
+		if (Volatile.Read(ref _shutdownBegun) == 0)
+			PtyNative.WaitReadable(fd, Volatile.Read(ref _wakeFd), Timeout.Infinite);
+
+		if (Volatile.Read(ref _shutdownBegun) != 0)
+		{
+			// What the child writes on its way out is still wanted, but only for so long.
+			_lastWordsUntil ??= Environment.TickCount64 + LastWordsMs;
+			long left = _lastWordsUntil.Value - Environment.TickCount64;
+			if (left <= 0 || !PtyNative.WaitReadable(fd, -1, (int)left)) return 0;
+		}
+
 		return PtyNative.read(fd, buf, count);
 	}
 
@@ -116,7 +139,6 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 	{
 		int fd = Volatile.Read(ref _masterFd);
 		if (fd < 0) return;
-		_log?.LogDebug($"LinuxPtyBackend.Resize({rows}x{cols})", "PTY");
 		PtyNative.Resize(fd, rows, cols);
 	}
 
@@ -125,20 +147,24 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 	{
 		if (Interlocked.Exchange(ref _shutdownBegun, 1) != 0) return;
 
-		_log?.LogDebug($"LinuxPtyBackend.BeginShutdown: SIGHUP to process group {_childPid}", "PTY");
 
 		// SIGHUP to the GROUP is what actually wakes a blocked read: the read then returns
 		// -1/EIO, which the read loop already treats as end-of-stream. Closing the fd would not
 		// wake it (measured). The fd stays open until Dispose so the loop can drain whatever the
 		// child wrote on its way out.
 		try { PtyNative.KillGroup(_childPid, PtyNative.SIGHUP); } catch { }
+
+		// A child may ignore that, so the reader is woken directly too.
+		lock (_wakeLock)
+		{
+			if (_wakeFd >= 0) PtyNative.Wake(_wakeFd);
+		}
 	}
 
 	public void Dispose()
 	{
 		if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-		_log?.LogDebug($"LinuxPtyBackend.Dispose: tearing down pid {_childPid}", "PTY");
 
 		// Signal first in case Dispose was reached without BeginShutdown.
 		BeginShutdown();
@@ -171,6 +197,12 @@ internal sealed class LinuxPtyBackend : IPtyBackend
 		if (fd >= 0)
 		{
 			try { PtyNative.close(fd); } catch { }
+		}
+
+		lock (_wakeLock)
+		{
+			if (_wakeFd >= 0) PtyNative.close(_wakeFd);
+			_wakeFd = -1;
 		}
 
 		// The Process object holds a native handle; without this it is released only by

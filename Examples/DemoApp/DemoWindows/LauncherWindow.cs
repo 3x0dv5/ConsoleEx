@@ -46,11 +46,13 @@ public static class LauncherWindow
 					.AddItem("Form", subtitle: "Labeled inputs, validation, sections, hints", content: MakeInfoPanel("Form"))
 				.AddItem("Table", subtitle: "Interactive employee directory", content: MakeInfoPanel("Table"))
 				.AddItem("Tree Table", subtitle: "A table whose rows nest", content: MakeInfoPanel("Tree Table"))
+				.AddItem("Table Wrapping", subtitle: "A table column that wraps instead of clipping", content: MakeInfoPanel("Table Wrapping"))
 				.AddItem("DataGrid", subtitle: "Virtual DataGrid with 10K rows", content: MakeInfoPanel("DataGrid"))
 				.AddItem("Source Filtering", subtitle: "Data source handles its own filters", content: MakeInfoPanel("Source Filtering"))
 				.AddItem("Nerd Fonts", subtitle: "NerdFont icon showcase", content: MakeInfoPanel("Nerd Fonts"))
 				.AddItem("Markup Syntax", subtitle: "Rich markup system demo", content: MakeInfoPanel("Markup Syntax"))
 				.AddItem("Markdown", subtitle: "[markdown] tag + clickable, keyboard-navigable links", content: MakeInfoPanel("Markdown"))
+				.AddItem("Line Breaks", subtitle: "Where wrapped text is allowed to break", content: MakeInfoPanel("Line Breaks"))
 				.AddItem("Selectable Text", subtitle: "Mouse select & Ctrl+C copy (markup stripped)", content: MakeInfoPanel("Selectable Text"))
 				.AddItem("International & Emoji", subtitle: "Unicode & emoji support", content: MakeInfoPanel("International & Emoji"))
 				.AddItem("Data Binding", subtitle: "MVVM data binding", content: MakeInfoPanel("Data Binding"))
@@ -266,11 +268,13 @@ public static class LauncherWindow
 			"Form" => FormDemoWindow.Create(ws),
 			"Table" => TableDemoWindow.Create(ws),
 			"Tree Table" => TreeTableDemoWindow.Create(ws),
+			"Table Wrapping" => TableWrapDemoWindow.Create(ws),
 			"DataGrid" => DataGridWindow.Create(ws),
 			"Source Filtering" => SourceFilterDemoWindow.Create(ws),
 			"Nerd Fonts" => NerdFontWindow.Create(ws),
 			"Markup Syntax" => MarkupSyntaxWindow.Create(ws),
 			"Markdown" => MarkdownDemoWindow.Create(ws),
+			"Line Breaks" => LineBreakPolicyDemoWindow.Create(ws),
 			"Selectable Text" => SelectableTextDemoWindow.Create(ws),
 			"International & Emoji" => InternationalWindow.Create(ws),
 			"Data Binding" => DataBindingWindow.Create(ws),
@@ -569,6 +573,21 @@ public static class LauncherWindow
 				"  - Drag column borders to resize",
 				"  - Markup-colored status column",
 			},
+			"Table Wrapping" => new List<string>
+			{
+				"[bold]Wrapping Cells[/]",
+				"",
+				"A narrow ID beside a long Summary, in a space",
+				"too narrow for both. The Summary column wraps;",
+				"the row grows to its tallest wrapped cell.",
+				"",
+				"[dim]Features:[/]",
+				"  - W toggles wrapping on the Summary column",
+				"  - L caps a cell at 2 lines, ending in an ellipsis",
+				"  - ID and Severity are centred in a tall row",
+				"  - Drag a column border to re-wrap at a new width",
+				"  - Up and Down move a row, not a line",
+			},
 			"Tree Table" => new List<string>
 			{
 				"[bold]Tree Table[/]",
@@ -636,6 +655,27 @@ public static class LauncherWindow
 				"[dim]Controls used:[/]",
 				"  - MarkupControl, ScrollablePanelControl",
 				"  - RuleControl",
+			},
+			"Line Breaks" => new List<string>
+			{
+				"[bold]Line Break Policies[/]",
+				"",
+				"The same text wrapped under three policies, side by",
+				"side. The default follows the Unicode algorithm,",
+				"which permits a break between a period and a closing",
+				"quote: a quoted sentence can leave its quote alone",
+				"on the next row.",
+				"",
+				"[dim]What each column shows:[/]",
+				"  - A stranded quote, and the wrap that avoids it",
+				"  - Breaking only at spaces moves a word whole",
+				"  - A spaceless URL falls back to the default rules",
+				"  - With no fallback, such a row is cut at the width",
+				"  - A CJK run breaks between characters either way",
+				"",
+				"[dim]Set it once at startup:[/]",
+				"  MarkupParser.LineBreakPolicy =",
+				"    WhitespaceLineBreakPolicy.Default;",
 			},
 			"Markdown" => new List<string>
 			{

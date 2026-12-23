@@ -202,7 +202,6 @@ namespace SharpConsoleUI.Controls
 			bool mouseOnScrollbar = IsClickOnScrollbar(args);
 
 			// Get visible height to properly calculate item index
-			int effectiveMaxVisibleItems = GetEffectiveVisibleItems();
 			int totalVisibleLines = CalculateTotalVisibleItemsHeight();
 			if (!mouseOnScrollbar && relativeY >= 0 && relativeY < totalVisibleLines)
 			{
@@ -234,7 +233,7 @@ namespace SharpConsoleUI.Controls
 			}
 			else if (args.HasFlag(MouseFlags.WheeledDown))
 			{
-				int maxScroll = Math.Max(0, _items.Count - effectiveMaxVisibleItems);
+				int maxScroll = MaxScrollOffset();
 				if (_scrollOffset < maxScroll)
 				{
 					_scrollOffset = Math.Min(maxScroll, _scrollOffset + _mouseWheelScrollSpeed);
@@ -278,7 +277,9 @@ namespace SharpConsoleUI.Controls
 				&& _doubleClickActivates && !_activateOnSingleClick)
 			{
 				int clickedIndex = GetItemIndexAtRelativeY(relativeY);
-				if (clickedIndex >= 0)
+				// Taken before any handler runs: one of them may change the items.
+				var item = ItemAt(clickedIndex);
+				if (item != null)
 				{
 					// Commit highlight to selection
 					if (_selectedIndex != clickedIndex)
@@ -289,10 +290,9 @@ namespace SharpConsoleUI.Controls
 					MouseDoubleClick?.Invoke(this, args);
 
 					// Fire ItemActivated
-					var item = _items[clickedIndex];
 					if (item.IsEnabled)
 					{
-						ItemActivated?.Invoke(this, item);
+						RaiseItemActivated(item);
 					}
 
 					Invalidate(Invalidation.Relayout);
@@ -312,16 +312,17 @@ namespace SharpConsoleUI.Controls
 
 				{
 					int clickedIndex = GetItemIndexAtRelativeY(relativeY);
-					if (clickedIndex >= 0)
+					var clickedItem = ItemAt(clickedIndex);
+					if (clickedItem != null)
 					{
 						// Checkbox mode: clicking the [ ]/[x] prefix (first 5 columns) toggles without selecting
-						if (_checkboxMode && _items[clickedIndex].IsEnabled)
+						if (_checkboxMode && clickedItem.IsEnabled)
 						{
 							int relativeX = args.Position.X - Margin.Left;
 							if (relativeX >= 0 && relativeX < 5)
 							{
-								_items[clickedIndex].IsChecked = !_items[clickedIndex].IsChecked;
-								CheckedItemsChanged?.Invoke(this, EventArgs.Empty);
+								clickedItem.IsChecked = !clickedItem.IsChecked;
+								RaiseCheckedItemsChanged();
 								Invalidate(Invalidation.Relayout);
 								args.Handled = true;
 								return true;
@@ -337,10 +338,10 @@ namespace SharpConsoleUI.Controls
 						SelectedIndex = clickedIndex;
 						MouseClick?.Invoke(this, args);
 
-						if (_activateOnSingleClick && _items[clickedIndex].IsEnabled
+						if (_activateOnSingleClick && clickedItem.IsEnabled
 							&& !_swallowNextClick)
 						{
-							ItemActivated?.Invoke(this, _items[clickedIndex]);
+							RaiseItemActivated(clickedItem);
 						}
 
 						_swallowNextClick = false;
@@ -364,7 +365,7 @@ namespace SharpConsoleUI.Controls
 
 		/// <summary>
 		/// Maps a relative Y line position (within the item area) to an item index,
-		/// accounting for multi-line items. Returns -1 if the position is out of bounds.
+		/// accounting for multi-line items. Returns -1 if no item is drawn there.
 		/// </summary>
 		private int GetItemIndexAtRelativeY(int relativeY)
 		{
@@ -375,7 +376,8 @@ namespace SharpConsoleUI.Controls
 
 			lock (_itemsLock)
 			{
-				for (int i = scrollOffset; i < _items.Count; i++)
+				int end = Math.Min(_items.Count, scrollOffset + (_calculatedMaxVisibleItems ?? _items.Count));
+				for (int i = scrollOffset; i < end; i++)
 				{
 					int itemHeight = _items[i].Lines.Count;
 					if (relativeY < linesSoFar + itemHeight)
@@ -385,6 +387,12 @@ namespace SharpConsoleUI.Controls
 			}
 
 			return -1;
+		}
+
+		/// <summary>The item at an index, or null when there is none.</summary>
+		private ListItem? ItemAt(int index)
+		{
+			lock (_itemsLock) { return index >= 0 && index < _items.Count ? _items[index] : null; }
 		}
 
 		private int CalculateTotalVisibleItemsHeight()
@@ -469,7 +477,7 @@ namespace SharpConsoleUI.Controls
 				ScrollbarHelper.GetVerticalGeometry(scrollbarHeight, _items.Count, effectiveMaxVisibleItems, _scrollOffset);
 
 			int relY = args.Position.Y - scrollbarStartY;
-			int maxOffset = Math.Max(0, _items.Count - effectiveMaxVisibleItems);
+			int maxOffset = MaxScrollOffset();
 
 			var zone = ScrollbarHelper.HitTest(relY, trackHeight, thumbY, thumbHeight);
 			switch (zone)

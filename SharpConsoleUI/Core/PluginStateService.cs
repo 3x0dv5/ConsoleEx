@@ -186,7 +186,7 @@ namespace SharpConsoleUI.Core
 			{
 				lock (_lock)
 				{
-					return _loadedPlugins.AsReadOnly();
+					return _loadedPlugins.ToList().AsReadOnly();
 				}
 			}
 		}
@@ -319,47 +319,51 @@ namespace SharpConsoleUI.Core
 				// Initialize the plugin
 				plugin.Initialize(_windowSystem);
 
+				// Ask for everything before registering anything: a plugin that throws half way must not
+				// leave its first half behind.
+				var themes = plugin.GetThemes().ToList();
+				var controls = plugin.GetControls().ToList();
+				var windows = plugin.GetWindows().ToList();
+#pragma warning disable CS0618 // Type or member is obsolete
+				var legacyServices = plugin.GetServices().ToList();
+#pragma warning restore CS0618 // Type or member is obsolete
+				var servicePlugins = plugin.GetServicePlugins().ToList();
+				var actionProviders = plugin.GetActionProviders().ToList();
+
 				// Register themes into THIS window system's instance registry, so plugin themes are
 				// scoped to the system the plugin was loaded into rather than leaking globally.
-				foreach (var theme in plugin.GetThemes())
+				foreach (var theme in themes)
 				{
 					_windowSystem.ThemeRegistryService.RegisterTheme(theme.Name, theme.Description, () => theme.Theme);
-					_logService?.LogDebug($"Registered theme: {theme.Name}", "Plugins");
 				}
 
 				// Register control factories
-				foreach (var control in plugin.GetControls())
+				foreach (var control in controls)
 				{
 					_controlFactories[control.Name] = control.Factory;
-					_logService?.LogDebug($"Registered control: {control.Name}", "Plugins");
 				}
 
 				// Register window factories
-				foreach (var window in plugin.GetWindows())
+				foreach (var window in windows)
 				{
 					_windowFactories[window.Name] = window.Factory;
-					_logService?.LogDebug($"Registered window: {window.Name}", "Plugins");
 				}
 
 				// Register legacy type-based services
-#pragma warning disable CS0618 // Type or member is obsolete
-				foreach (var service in plugin.GetServices())
+				foreach (var service in legacyServices)
 				{
 					_legacyServices[service.ServiceType] = service.Instance;
-					_logService?.LogDebug($"Registered legacy service: {service.ServiceType.Name}", "Plugins");
 				}
-#pragma warning restore CS0618 // Type or member is obsolete
 
 				// Register new name-based service plugins
-				foreach (var servicePlugin in plugin.GetServicePlugins())
+				foreach (var servicePlugin in servicePlugins)
 				{
 					_services[servicePlugin.ServiceName] = servicePlugin;
-					_logService?.LogDebug($"Registered service plugin: {servicePlugin.ServiceName}", "Plugins");
 					ServiceRegistered?.Invoke(this, new ServiceRegisteredEventArgs(servicePlugin.ServiceName, servicePlugin));
 				}
 
 				// Register action providers
-				foreach (var actionProvider in plugin.GetActionProviders())
+				foreach (var actionProvider in actionProviders)
 				{
 					if (_actionProviders.ContainsKey(actionProvider.ProviderName))
 					{
@@ -368,7 +372,6 @@ namespace SharpConsoleUI.Core
 					}
 
 					_actionProviders[actionProvider.ProviderName] = actionProvider;
-					_logService?.LogDebug($"Registered action provider: {actionProvider.ProviderName}", "Plugins");
 				}
 
 				_loadedPlugins.Add(plugin);
@@ -411,7 +414,7 @@ namespace SharpConsoleUI.Core
 					PluginUnloaded?.Invoke(this, new PluginEventArgs(plugin));
 					StateChanged?.Invoke(this, new PluginStateChangedEventArgs(previousState, newState));
 
-					_logService?.LogInfo($"Unloaded plugin: {plugin.Info.Name}", "Plugins");
+					_logService?.LogDebug($"Unloaded plugin: {plugin.Info.Name}", "Plugins");
 				}
 			}
 		}
@@ -589,6 +592,7 @@ namespace SharpConsoleUI.Core
 				_windowFactories.Clear();
 				_legacyServices.Clear();
 				_services.Clear();
+				_actionProviders.Clear();
 
 				_disposed = true;
 			}

@@ -75,14 +75,18 @@ public sealed class TerminalControl
 	/// <summary>
 	/// Whether the containing window force-closes itself when the process exits. True by
 	/// default because every existing consumer relies on the window tearing itself down at
-	/// EOF; keeping it open is opt-in via <see cref="Builders.TerminalBuilder.KeepOpenOnExit"/>.
+	/// EOF, and applies to a terminal added straight to its window: one inside another container
+	/// shares the window and leaves it open. Keeping it open is opt-in via <see cref="Builders.TerminalBuilder.KeepOpenOnExit"/>.
 	/// When false the final screen stays put — scrolling and <see cref="GetTranscript"/> keep
 	/// working after disposal — and closing the window becomes the host's job, typically from
 	/// a <see cref="ProcessExited"/> handler after reading <see cref="ExitCode"/>.
 	/// </summary>
 	public bool CloseWindowOnExit { get; init; } = true;
 
-	/// <summary>Raised on the PTY read thread when the spawned process exits.</summary>
+	/// <summary>
+	/// Raised when the spawned process exits: on the UI thread while the terminal is in a window, and
+	/// otherwise on the PTY read thread.
+	/// </summary>
 	public event EventHandler? ProcessExited;
 
 	/// <summary>Async counterpart of <see cref="ProcessExited"/>.</summary>
@@ -91,8 +95,6 @@ public sealed class TerminalControl
 	internal TerminalControl(string exe, string[]? args, string? workingDirectory = null, ILogService? logService = null, Color? defaultBackground = null)
 	{
 		_log = logService;
-		_log?.LogInfo($"TerminalControl: creating for '{exe}' args=[{string.Join(" ", args ?? Array.Empty<string>())}] cwd='{workingDirectory ?? "(inherit)"}'", "Terminal");
-
 		if (OperatingSystem.IsLinux())
 		{
 			int rows = 24, cols = 80;
@@ -116,13 +118,11 @@ public sealed class TerminalControl
 
 		_readThread = new Thread(ReadLoop) { IsBackground = true, Name = "PTY-read" };
 		_readThread.Start();
-		_log?.LogInfo($"TerminalControl: PTY read thread started (childPid={_pty.ChildProcessId})", "Terminal");
 	}
 
 
 	private void ReadLoop()
 	{
-		_log?.LogDebug($"TerminalControl.ReadLoop: entering (pid={_pty.ChildProcessId})", "Terminal");
 		var buf = new byte[4096];
 		while (true)
 		{
@@ -137,7 +137,7 @@ public sealed class TerminalControl
 			Invalidate(Invalidation.Relayout);
 		}
 
-		_log?.LogInfo($"TerminalControl.ReadLoop: EOF reached (pid={_pty.ChildProcessId}), closeWindowOnExit={CloseWindowOnExit}", "Terminal");
+		_log?.LogDebug($"TerminalControl.ReadLoop: EOF reached (pid={_pty.ChildProcessId}), closeWindowOnExit={CloseWindowOnExit}", "Terminal");
 
 		// The read ended, so the session is over however it got here — the child exited on its
 		// own, or Dispose signalled it. Teardown therefore finishes HERE, on this thread, in both
@@ -167,8 +167,12 @@ public sealed class TerminalControl
 	{
 		if (Interlocked.Exchange(ref _exitAnnounced, 1) != 0) return;
 
-		var window = Container as Window;
+		var window = this.GetParentWindow();
 		var windowSystem = window?.GetConsoleWindowSystem;
+
+		// Only a terminal that has the window to itself closes it. A nested one shares it: the shell in a
+		// tab ending must not take the editor in the next tab with it.
+		bool closesWindow = CloseWindowOnExit && Container is Window;
 
 		// The event fires regardless of CloseWindowOnExit: a host keeping the window open still
 		// needs to know the process is gone — this is its cue to read ExitCode/GetTranscript()
@@ -184,14 +188,14 @@ public sealed class TerminalControl
 			windowSystem.EnqueueOnUIThread(() =>
 			{
 				SharpConsoleUI.Core.AsyncEvent.Raise(ProcessExited, ProcessExitedAsync, this, EventArgs.Empty, _log);
-				if (CloseWindowOnExit)
+				if (closesWindow)
 					window!.Close(force: true);
 			}, "terminalControl.ProcessExited");
 		}
 		else
 		{
 			SharpConsoleUI.Core.AsyncEvent.Raise(ProcessExited, ProcessExitedAsync, this, EventArgs.Empty, _log);
-			if (CloseWindowOnExit)
+			if (closesWindow)
 				window?.Close(force: true);
 		}
 	}
@@ -285,7 +289,6 @@ public sealed class TerminalControl
 	public void Dispose()
 	{
 		if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-		_log?.LogDebug("TerminalControl.Dispose", "Terminal");
 
 		// Wake the reader. On Linux this signals the child's process group, which is the only
 		// thing that unblocks a pending read; on Windows it closes the ConPTY. Either way it
@@ -582,14 +585,16 @@ public sealed class TerminalControl
 
 		lock (_lock)
 		{
-			if (bounds.Width != _vt.Width || bounds.Height != _vt.Height)
+			int columns = Math.Max(1, bounds.Width);
+			int rows = Math.Max(1, bounds.Height);
+			if (columns != _vt.Width || rows != _vt.Height)
 			{
 				// The VT machine is always resized: its buffers outlive the PTY so the final
 				// screen reflows with the window after the process has gone. Only the PTY side
 				// is skipped once the session has ended — there is no child left to tell.
-				_vt.Resize(bounds.Width, bounds.Height);
+				_vt.Resize(columns, rows);
 				if (_disposed == 0)
-					_pty.Resize(bounds.Height, bounds.Width);
+					_pty.Resize(rows, columns);
 				// Clamp scroll offset after resize
 				_scrollOffset = Math.Min(_scrollOffset, _vt.ScrollbackCount);
 
@@ -619,9 +624,15 @@ public sealed class TerminalControl
 					int cx = _vt.CursorX, cy = _vt.CursorY;
 					if (cx < bounds.Width && cy < bounds.Height)
 					{
-						var cell = _vt.Screen.GetCell(cx, cy);
-						buffer.SetNarrowCell(bounds.X + cx, bounds.Y + cy,
-									   cell.Character, cell.Background, cell.Foreground);
+						// A cursor on either half of a wide character covers all of it
+						if (cx > 0 && _vt.Screen.GetCell(cx, cy).IsWideContinuation) cx--;
+						int cursorWidth = _vt.Screen.GetCell(cx + 1, cy).IsWideContinuation ? 2 : 1;
+						for (int i = 0; i < cursorWidth; i++)
+						{
+							var cell = _vt.Screen.GetCell(cx + i, cy);
+							(cell.Foreground, cell.Background) = (cell.Background, cell.Foreground);
+							buffer.SetCell(bounds.X + cx + i, bounds.Y + cy, cell);
+						}
 					}
 				}
 			}
@@ -644,9 +655,7 @@ public sealed class TerminalControl
 						int lineWidth = Math.Min(vtWidth, line.Length);
 						for (int x = 0; x < lineWidth; x++)
 						{
-							var c = line[x];
-							buffer.SetNarrowCell(bounds.X + x, bounds.Y + row,
-										   c.Character, c.Foreground, c.Background);
+							buffer.SetCell(bounds.X + x, bounds.Y + row, line[x]);
 						}
 						// Fill remainder if line is narrower than current width
 						for (int x = lineWidth; x < bounds.Width; x++)

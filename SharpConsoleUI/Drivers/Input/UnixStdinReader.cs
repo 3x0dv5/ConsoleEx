@@ -47,7 +47,10 @@ namespace SharpConsoleUI.Drivers.Input
 			Action<ConsoleKeyInfo> onKey,
 			Action<List<MouseFlags>, Point> onMouse,
 			Action<string> onPaste,
-			Action<MouseFlags, Point> continuousButtonPressedHandler)
+			Action<MouseFlags, Point> continuousButtonPressedHandler,
+			Action<bool>? onFocus = null,
+			Action<byte[]>? onUnknown = null,
+			Action<Exception>? onError = null)
 		{
 			var buffer = new byte[ReadBufferSize];
 
@@ -74,89 +77,87 @@ namespace SharpConsoleUI.Drivers.Input
 				if (bytesRead <= 0)
 					break;
 
-				var events = _parser.Parse(buffer.AsSpan(), bytesRead);
+				Dispatch(_parser.Parse(buffer.AsSpan(), bytesRead));
 
-				// ESC timeout: if we got a lone ESC byte, wait briefly for follow-up.
-				// We use ReadAsync + Wait(timeout). If the timeout expires, we MUST
-				// await the ReadAsync to completion before continuing so that the
-				// pending async read doesn't race with the next synchronous Read.
-				if (events.Count == 0 && bytesRead == 1 && buffer[0] == 0x1B)
+				// ESC timeout: a trailing ESC may be the key or the start of a sequence, and only time
+				// tells. If nothing follows within the window it is flushed as the key, but the
+				// ReadAsync is still pending and will capture the next byte, so it must be awaited
+				// before the next synchronous Read rather than raced against it.
+				//
+				// A LOOP, NOT A SINGLE WAIT. The bytes that pending read captures can themselves end in
+				// an ESC. Handled once, that second ESC sat in the parser until some later key arrived:
+				// every other Escape press was delivered one key late, or never if it was the last.
+				//
+				// The PARSER says whether something is outstanding. Testing for a read of exactly one
+				// ESC byte missed an Escape that arrived in the same read as the key before it.
+				while (_parser.IsAwaitingFollowUp && !cancellationToken.IsCancellationRequested)
 				{
-					var escWaitStart = DateTime.UtcNow;
-					bool gotMore = false;
+					int moreBytes = 0;
 					try
 					{
 						var readTask = _stdin.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
-						int remainingMs = Math.Max(1, EscTimeoutMs - (int)(DateTime.UtcNow - escWaitStart).TotalMilliseconds);
-						if (readTask.Wait(remainingMs))
-						{
-							int moreBytes = readTask.Result;
-							if (moreBytes > 0)
-							{
-								events.AddRange(_parser.Parse(buffer.AsSpan(), moreBytes));
-								gotMore = true;
-							}
-						}
-						else
-						{
-							// Timeout expired — flush ESC as standalone key, but the
-							// ReadAsync is still pending and will capture the next byte.
-							// We must await it so we don't lose that byte.
-							events.AddRange(_parser.Flush());
-							gotMore = true; // skip second Flush below
+						if (!readTask.Wait(EscTimeoutMs))
+							Dispatch(_parser.Flush());
 
-							// Dispatch the standalone ESC now
-							foreach (var evt in events)
-							{
-								if (cancellationToken.IsCancellationRequested) break;
-								if (evt is KeyInputEvent keyEvt)
-									onKey(keyEvt.KeyInfo);
-								else if (evt is PasteInputEvent pasteEvt)
-									onPaste(pasteEvt.Text);
-							}
-							events.Clear();
-
-							// Now wait for the pending ReadAsync to complete — this will
-							// capture the next keypress that would otherwise be lost
-							try
-							{
-								int moreBytes = readTask.GetAwaiter().GetResult();
-								if (moreBytes > 0)
-									events.AddRange(_parser.Parse(buffer.AsSpan(), moreBytes));
-							}
-							catch { }
-						}
+						moreBytes = readTask.GetAwaiter().GetResult();
 					}
-					catch { }
+					catch (Exception)
+					{
+						// The stream closed or the reader was cancelled mid-wait; flushed below, and the
+						// next blocking Read ends the loop.
+					}
 
-					if (!gotMore)
-						events.AddRange(_parser.Flush());
+					Dispatch(moreBytes > 0 ? _parser.Parse(buffer.AsSpan(), moreBytes) : _parser.Flush());
 				}
+			}
 
-				// Dispatch events
+			void Dispatch(List<InputEvent> events)
+			{
 				foreach (var evt in events)
 				{
 					if (cancellationToken.IsCancellationRequested)
 						break;
 
-					switch (evt)
+					// An application's handler runs under some of these. One that throws costs its own
+					// event, not every keystroke after it: this thread is the only one reading stdin.
+					try
 					{
-						case KeyInputEvent keyEvt:
-							onKey(keyEvt.KeyInfo);
-							break;
-
-						case PasteInputEvent pasteEvt:
-							onPaste(pasteEvt.Text);
-							break;
-
-						case MouseInputEvent mouseEvt:
-							var flags = ProcessMouseEvent(
-								mouseEvt.Flags, mouseEvt.Position,
-								onMouse, continuousButtonPressedHandler);
-							if (flags != null && flags.Count > 0)
-								onMouse(flags, mouseEvt.Position);
-							break;
+						DispatchOne(evt);
 					}
+					catch (Exception ex)
+					{
+						onError?.Invoke(ex);
+					}
+				}
+			}
+
+			void DispatchOne(InputEvent evt)
+			{
+				switch (evt)
+				{
+					case KeyInputEvent keyEvt:
+						onKey(keyEvt.KeyInfo);
+						break;
+
+					case PasteInputEvent pasteEvt:
+						onPaste(pasteEvt.Text);
+						break;
+
+					case FocusInputEvent focusEvt:
+						onFocus?.Invoke(focusEvt.Focused);
+						break;
+
+					case MouseInputEvent mouseEvt:
+						var flags = ProcessMouseEvent(
+							mouseEvt.Flags, mouseEvt.Position,
+							onMouse, continuousButtonPressedHandler);
+						if (flags != null && flags.Count > 0)
+							onMouse(flags, mouseEvt.Position);
+						break;
+
+					case UnknownSequenceEvent unknownEvt:
+						onUnknown?.Invoke(unknownEvt.Data);
+						break;
 				}
 			}
 		}

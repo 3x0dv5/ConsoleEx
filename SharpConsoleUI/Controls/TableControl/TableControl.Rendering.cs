@@ -51,6 +51,28 @@ public partial class TableControl
 	/// </remarks>
 	protected virtual string? GetCellPrefixMarkup(int dataRowIndex, int columnIndex) => null;
 
+	/// <summary>
+	/// The prefix for the lines of a wrapping row AFTER its first, where
+	/// <see cref="GetCellPrefixMarkup"/> gives the first line's.
+	/// </summary>
+	/// <param name="dataRowIndex">The row, in data order.</param>
+	/// <param name="columnIndex">The data column.</param>
+	/// <returns>Markup of the same display width as the row's own prefix, or null for none.</returns>
+	/// <remarks>
+	/// <para>
+	/// The default returns null, so a prefix appears on the row's first line only. That is right
+	/// for a prefix that marks the row, like a badge or a bullet, and wrong for one that draws
+	/// structure: a tree's guides have to carry down a tall row or the hierarchy stops reading
+	/// halfway through it.
+	/// </para>
+	/// <para>
+	/// Whatever this returns must be the same display width as
+	/// <see cref="GetCellPrefixMarkup"/> returned for the same row and column, or the value
+	/// column will start at a different x on the continuation lines.
+	/// </para>
+	/// </remarks>
+	protected virtual string? GetCellPrefixContinuationMarkup(int dataRowIndex, int columnIndex) => null;
+
 	/// <summary>The checkbox cell's text for one row.</summary>
 	/// <param name="row">The row being painted, or null over a data source.</param>
 	/// <param name="isChecked">Whether the row reads as checked.</param>
@@ -71,13 +93,23 @@ public partial class TableControl
 	/// The prefixes of one row's cells, indexed as the painter indexes columns (the checkbox column
 	/// first, in checkbox mode), or null when the row has none.
 	/// </summary>
-	private string?[]? GetCellPrefixes(int dataRowIndex, int dataColumnCount, int paintedColumnCount)
+	/// <param name="dataRowIndex">The row, in data order.</param>
+	/// <param name="dataColumnCount">How many data columns the row has.</param>
+	/// <param name="paintedColumnCount">How many columns the painter draws, checkbox included.</param>
+	/// <param name="line">
+	/// Which line of a wrapping row is being drawn. 0 is the row's own line and gets the prefix a
+	/// derived table supplies; a later line gets its continuation, so a tree's guides carry down a
+	/// tall row instead of stopping after its first line.
+	/// </param>
+	private string?[]? GetCellPrefixes(int dataRowIndex, int dataColumnCount, int paintedColumnCount, int line = 0)
 	{
 		string?[]? prefixes = null;
 		int shift = paintedColumnCount - dataColumnCount;
 		for (int c = 0; c < dataColumnCount; c++)
 		{
-			string? prefix = GetCellPrefixMarkup(dataRowIndex, c);
+			string? prefix = line == 0
+				? GetCellPrefixMarkup(dataRowIndex, c)
+				: GetCellPrefixContinuationMarkup(dataRowIndex, c);
 			if (string.IsNullOrEmpty(prefix)) continue;
 
 			prefixes ??= new string?[paintedColumnCount];
@@ -85,6 +117,121 @@ public partial class TableControl
 		}
 		return prefixes;
 	}
+
+	/// <summary>
+	/// One row's cells wrapped to their columns, so each painted line can be drawn by the same
+	/// row painter the single-line table has always used.
+	/// </summary>
+	/// <remarks>
+	/// Deliberately a string per cell per line rather than pre-parsed cells: that is what
+	/// <see cref="TableRowPainter.DrawDataRow"/> already takes, so every truncation, wide-glyph,
+	/// alignment and fade path in it keeps working untouched. Wrapping produces cells, and this
+	/// turns them back into text; the alternative was a second copy of that painter for tall
+	/// rows, which would drift from the original on the first bug fix to either.
+	/// </remarks>
+	private sealed class WrappedRow
+	{
+		private readonly string[][] _linesPerColumn;
+		private readonly VerticalAlignment[] _align;
+		private readonly IList<string> _original;
+
+		internal WrappedRow(string[][] linesPerColumn, VerticalAlignment[] align, IList<string> original)
+		{
+			_linesPerColumn = linesPerColumn;
+			_align = align;
+			_original = original;
+		}
+
+		/// <summary>What each column shows on one line of the row.</summary>
+		internal IList<string> LineCells(int line, int rowHeight)
+		{
+			var cells = new string[_linesPerColumn.Length];
+			for (int c = 0; c < _linesPerColumn.Length; c++)
+			{
+				string[] lines = _linesPerColumn[c];
+				int index = line - VerticalOffset(_align[c], rowHeight, lines.Length);
+				cells[c] = index >= 0 && index < lines.Length ? lines[index] : string.Empty;
+			}
+			return cells;
+		}
+
+		/// <summary>
+		/// The line of the row a cell's first line goes on, given where the column wants to sit.
+		/// </summary>
+		/// <remarks>
+		/// Fill reads as Top: a cell's text cannot stretch to fill a height, and refusing a valid
+		/// enum value would be worse than giving it the sensible reading. A cell as tall as the
+		/// row gets offset 0 whatever the alignment, since there is nowhere to move it to.
+		/// </remarks>
+		private static int VerticalOffset(VerticalAlignment align, int rowHeight, int cellLines)
+		{
+			int slack = rowHeight - cellLines;
+			if (slack <= 0) return 0;
+
+			return align switch
+			{
+				VerticalAlignment.Center => slack / 2,
+				VerticalAlignment.Bottom => slack,
+				_ => 0,
+			};
+		}
+
+		/// <summary>The row's untouched cells, for the single-line path.</summary>
+		internal IList<string> Original => _original;
+	}
+
+	/// <summary>
+	/// Wraps a row's cells and reports how many lines it needs, or null when no column wraps.
+	/// </summary>
+	/// <remarks>
+	/// Returning null rather than a height-of-one WrappedRow is what keeps the non-wrapping table
+	/// on the code path it has always used: the caller passes the row's own cells straight to the
+	/// painter, with no wrap, no allocation and no per-cell round trip through the parser.
+	/// </remarks>
+	private WrappedRow? BuildWrappedRow(IList<string> rowCells, int[] colWidths,
+		List<TableColumn>? cols, Color fg, Color bg, int editCellIndex, bool wrapsAnything,
+		out int rowHeight)
+	{
+		rowHeight = 1;
+		if (cols == null || !wrapsAnything) return null;
+
+		var linesPerColumn = new string[colWidths.Length][];
+		var align = new VerticalAlignment[colWidths.Length];
+		bool anyWrapped = false;
+
+		for (int c = 0; c < colWidths.Length; c++)
+		{
+			string text = c < rowCells.Count ? rowCells[c] : string.Empty;
+			var col = c < cols.Count ? cols[c] : null;
+			align[c] = col?.VerticalAlignment ?? CellVerticalAlignment;
+
+			// An editing cell stays one line: the caret moves through a single run of text, and
+			// wrapping it would move the caret to a line the cursor arithmetic knows nothing of.
+			if (col?.Wrap != true || c == editCellIndex)
+			{
+				linesPerColumn[c] = new[] { text };
+				continue;
+			}
+
+			var wrapped = TableCellWrapper.WrapCell(text, colWidths[c], col.MaxLines, fg, bg);
+			linesPerColumn[c] = wrapped
+				.Select(line => Parsing.MarkupParser.CellsToMarkup(line, fg, bg))
+				.ToArray();
+			if (wrapped.Count > 1) anyWrapped = true;
+			if (wrapped.Count > rowHeight) rowHeight = wrapped.Count;
+		}
+
+		// Every column fitted on one line, so this row is an ordinary row. Hand back null and let
+		// it paint through the original path with its own cells.
+		if (!anyWrapped)
+		{
+			rowHeight = 1;
+			return null;
+		}
+
+		return new WrappedRow(linesPerColumn, align, rowCells);
+	}
+
 
 	#endregion
 
@@ -171,7 +318,32 @@ public partial class TableControl
 		{
 			visibleRows = rowCount;
 		}
-		height += Math.Min(rowCount, visibleRows);
+		// A wrapping table has to ask for the lines it will DRAW, not the rows it holds. A host
+		// that reserved one line per row would give a five-row table five lines and then watch it
+		// paint twenty, so a ScrollablePanel could never scroll to its end.
+		//
+		// Measured at the widths THIS measure just computed rather than the last paint's: on the
+		// first measure there is no last paint, and on a reflow the old widths are exactly the
+		// ones that no longer apply.
+		if (HasWrappingColumns && colSnapshot != null && rowSnapshot != null)
+		{
+			int shown = Math.Min(rowCount, visibleRows);
+			for (int displayR = 0; displayR < shown; displayR++)
+			{
+				int dataR = MapDisplayToData(displayR);
+				if (dataR < 0 || dataR >= rowSnapshot.Count) { height++; continue; }
+
+				// Keyed by DATA index, as GetRowHeight is, so the two agree and a remapped
+				// display order cannot hand back the height of a different row.
+				int rowCopy = dataR;
+				height += _rowHeights.GetHeight(dataR, colWidths,
+					_ => rowSnapshot[rowCopy].Cells, colSnapshot);
+			}
+		}
+		else
+		{
+			height += Math.Min(rowCount, visibleRows);
+		}
 		if (_showRowSeparators && hasBorder)
 		{
 			int visibleDataRows = Math.Min(rowCount, visibleRows);
@@ -300,6 +472,7 @@ public partial class TableControl
 
 		int totalColumnsWidth = GetTotalColumnsWidth(colWidths);
 		bool showHScrollbar = ShouldShowHorizontalScrollbar(totalColumnsWidth, contentWidth);
+		RecordHorizontalScrollbar(showHScrollbar);
 
 		// Clamp locally rather than mutating _horizontalScrollOffset here - the field is authoritatively
 		// clamped by the mouse drag/wheel handlers; this just guards against a stale offset from before
@@ -308,6 +481,9 @@ public partial class TableControl
 		int effectiveHScroll = Math.Min(_horizontalScrollOffset, maxHScroll);
 
 		int startX = bounds.X + Margin.Left;
+
+		// Rows end where the table's own content does, short of its scrollbar and margin
+		var rowClip = clipRect.Intersect(new LayoutRect(startX, bounds.Y, contentWidth, bounds.Height));
 		int currentY = bounds.Y + Margin.Top;
 		int maxY = bounds.Bottom - Margin.Bottom;
 		if (showHScrollbar) maxY--; // reserve row for horizontal scrollbar
@@ -409,7 +585,7 @@ public partial class TableControl
 		if (hasBorder && currentY < maxY)
 		{
 			FillSideMargins(currentY);
-			TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, clipRect,
+			TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, rowClip,
 				box.TopLeft, box.TopTee, box.TopRight, box.Horizontal, hScrollOffset: effectiveHScroll);
 			currentY++;
 		}
@@ -452,7 +628,7 @@ public partial class TableControl
 			if (_checkboxMode)
 				headerCells.Insert(0, "");
 
-			TableRowPainter.DrawDataRow(buffer, style, startX, currentY, colWidths, clipRect,
+			TableRowPainter.DrawDataRow(buffer, style, startX, currentY, colWidths, rowClip,
 				headerCells, renderCols, headerFg, headerBg,
 				hScrollOffset: effectiveHScroll, trailingFillWidth: scrollbarGutter);
 
@@ -463,7 +639,7 @@ public partial class TableControl
 			if (hasBorder && currentY < maxY)
 			{
 				FillSideMargins(currentY);
-				TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, clipRect,
+				TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, rowClip,
 					box.LeftTee, box.Cross, box.RightTee, box.Horizontal, hScrollOffset: effectiveHScroll);
 				currentY++;
 			}
@@ -479,6 +655,22 @@ public partial class TableControl
 		int startRow = _scrollOffset;
 		int endRow = Math.Min(rowCount, _scrollOffset + GetVisibleRowCount());
 
+		// Asked once per paint. HasWrappingColumns takes the table lock and walks the columns, and
+		// the row loop below would otherwise ask it per row through BuildWrappedRow.
+		bool wrapsAnything = HasWrappingColumns;
+
+		// Where each row actually landed. The hit test used to derive this by subtracting the
+		// chrome and dividing by a constant, which is only right while every row is the same
+		// height; recording it makes a click resolve to the row that was drawn there.
+		//
+		// Recorded only for a wrapping table. With every row one line that arithmetic is exact and
+		// needs no bands, so a non-wrapping table should not pay a list plus a ToArray every frame
+		// for something nothing will read, and should keep resolving clicks against the live
+		// scroll offset rather than against the last paint.
+		var rowBands = wrapsAnything
+			? new List<(int Row, int FirstLine, int Height)>(Math.Max(0, endRow - startRow))
+			: null;
+
 		for (int displayR = startRow; displayR < endRow && currentY < maxY; displayR++)
 		{
 			int dataR = MapDisplayToData(displayR);
@@ -490,7 +682,7 @@ public partial class TableControl
 			if (displayR > startRow && _showRowSeparators && hasBorder && currentY < maxY)
 			{
 				FillSideMargins(currentY);
-				TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, clipRect,
+				TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, rowClip,
 					box.LeftTee, box.Cross, box.RightTee, box.Horizontal, hScrollOffset: effectiveHScroll);
 				currentY++;
 			}
@@ -588,7 +780,7 @@ public partial class TableControl
 			if (_isEditing && displayR == _selectedRowIndex && _selectedColumnIndex >= 0)
 			{
 				editCellIndex = _selectedColumnIndex;
-				editCursorPos = _editCursorPosition;
+				editCursorPos = UnicodeWidth.CharOffsetToColumn(_editBuffer, _editCursorPosition);
 				rowCells = new List<string>(rowCells);
 				if (_selectedColumnIndex < rowCells.Count)
 					rowCells[_selectedColumnIndex] = _editBuffer;
@@ -605,7 +797,7 @@ public partial class TableControl
 			// a keystroke late, on Enter, once the question had been settled.
 			List<(int Column, int Start, int Length)>? filterMatches = null;
 			if (_filterMode != FilterMode.None && _activeFilter != null)
-				filterMatches = FindMatchPositions(dataR, _activeFilter);
+				filterMatches = FindDrawnMatches(dataR, _activeFilter);
 
 			// Prepend checkbox cell and offset indices for silent column
 			if (_checkboxMode)
@@ -619,25 +811,49 @@ public partial class TableControl
 					filterMatches = filterMatches.Select(m => (m.Column + 1, m.Start, m.Length)).ToList();
 			}
 
-			FillSideMargins(currentY);
-			TableRowPainter.DrawDataRow(buffer, style, startX, currentY, colWidths, clipRect,
-				rowCells, renderCols, effectiveRowFg, effectiveRowBg,
-				hScrollOffset: effectiveHScroll,
-				isSelected: isRowSel || isHovered,
-				selectedCellIndex: selectedCell, selectedCellBg: cellHighlightBg, selectedCellFg: cellHighlightFg,
-				editCellIndex: editCellIndex, editCursorPos: editCursorPos,
-				filterMatches: filterMatches,
-				trailingFillWidth: scrollbarGutter,
-				cellPrefixes: GetCellPrefixes(dataR, colCount, colWidths.Length));
+			// How many lines this row takes, and what each of its cells shows on each of them.
+			// Null when no column wraps, which keeps the original single-line call below exactly
+			// as it was rather than routing it through a general case with a height of one.
+			var wrapped = BuildWrappedRow(rowCells, colWidths, renderCols, effectiveRowFg, effectiveRowBg,
+				editCellIndex, wrapsAnything, out int rowHeight);
+
+			// A row taller than the space left would be drawn half on and half off the bottom
+			// edge. Stop before it, as the loop already does for a single-line row that does not
+			// fit: a partly drawn row reads as a rendering fault, while a missing one reads as
+			// more content below, which is what the scrollbar is already saying.
+			if (rowHeight > 1 && currentY + rowHeight > maxY && currentY > dataStartY)
+				break;
+
+			int rowTop = currentY;
+			for (int line = 0; line < rowHeight && currentY < maxY; line++)
+			{
+				FillSideMargins(currentY);
+				TableRowPainter.DrawDataRow(buffer, style, startX, currentY, colWidths, rowClip,
+					wrapped == null ? rowCells : wrapped.LineCells(line, rowHeight),
+					renderCols, effectiveRowFg, effectiveRowBg,
+					hScrollOffset: effectiveHScroll,
+					isSelected: isRowSel || isHovered,
+					selectedCellIndex: selectedCell, selectedCellBg: cellHighlightBg, selectedCellFg: cellHighlightFg,
+					// The edit cursor belongs to the value being typed, which is on the row's
+					// first line; a cursor repeated down a tall row would show one caret per line.
+					editCellIndex: line == 0 ? editCellIndex : -1,
+					editCursorPos: line == 0 ? editCursorPos : -1,
+					filterMatches: line == 0 ? filterMatches : null,
+					trailingFillWidth: scrollbarGutter,
+					cellPrefixes: GetCellPrefixes(dataR, colCount, colWidths.Length, line));
+
+				currentY++;
+			}
 
 			// Update row rendered position for hit testing (for in-memory rows)
 			if (_dataSource == null && rowSnapshot != null && dataR < rowSnapshot.Count)
 			{
-				rowSnapshot[dataR].RenderedY = currentY;
-				rowSnapshot[dataR].RenderedHeight = 1;
+				rowSnapshot[dataR].RenderedY = rowTop;
+				rowSnapshot[dataR].RenderedHeight = currentY - rowTop;
 			}
 
-			currentY++;
+			// Where each visible row landed, for the hit test to search instead of dividing.
+			rowBands?.Add((displayR, rowTop - bounds.Y, currentY - rowTop));
 		}
 
 		// Pad with empty rows so the bottom border sits at the bottom of the allocated
@@ -650,7 +866,7 @@ public partial class TableControl
 		while (currentY < paddingStopY)
 		{
 			FillSideMargins(currentY);
-			TableRowPainter.DrawDataRow(buffer, style, startX, currentY, colWidths, clipRect,
+			TableRowPainter.DrawDataRow(buffer, style, startX, currentY, colWidths, rowClip,
 				new List<string>(), renderCols, fgColor, bgColor,
 				hScrollOffset: effectiveHScroll, trailingFillWidth: scrollbarGutter);
 			currentY++;
@@ -665,7 +881,7 @@ public partial class TableControl
 			{
 				filterBarTop = currentY - bounds.Y;
 				FillSideMargins(currentY);
-				TableRowPainter.DrawMergedHorizontalLine(buffer, style, startX, currentY, colWidths, clipRect,
+				TableRowPainter.DrawMergedHorizontalLine(buffer, style, startX, currentY, colWidths, rowClip,
 					box.LeftTee, box.RightTee, box.Horizontal);
 				currentY++;
 			}
@@ -678,7 +894,7 @@ public partial class TableControl
 				statusWidth += colWidths.Length + 1; // border overhead
 
 				FillSideMargins(currentY);
-				DrawFilterStatusBar(buffer, startX, currentY, statusWidth, clipRect,
+				DrawFilterStatusBar(buffer, startX, currentY, Math.Min(statusWidth, contentWidth), rowClip,
 					fgColor, effectiveBg, box, borderColor, hasBorder);
 				currentY++;
 				filterBarBottom = currentY - bounds.Y;
@@ -688,7 +904,7 @@ public partial class TableControl
 			if (currentY < maxY)
 			{
 				FillSideMargins(currentY);
-				TableRowPainter.DrawMergedHorizontalLine(buffer, style, startX, currentY, colWidths, clipRect,
+				TableRowPainter.DrawMergedHorizontalLine(buffer, style, startX, currentY, colWidths, rowClip,
 					box.BottomLeft, box.BottomRight, box.Horizontal);
 				currentY++;
 			}
@@ -697,7 +913,7 @@ public partial class TableControl
 		{
 			// Standard bottom border with column tees
 			FillSideMargins(currentY);
-			TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, clipRect,
+			TableRowPainter.DrawHorizontalLine(buffer, style, startX, currentY, colWidths, rowClip,
 				box.BottomLeft, box.BottomTee, box.BottomRight, box.Horizontal, hScrollOffset: effectiveHScroll);
 			currentY++;
 		}
@@ -712,22 +928,20 @@ public partial class TableControl
 
 		// Draw vertical scrollbar. GetVerticalScrollbarRect() is the single source of truth for this
 		// bar's rectangle, shared with hit testing in TableControl.Mouse.cs.
-		int vScrollbarX = bounds.X + GetVerticalScrollbarRect().x;
-		if (showVScrollbar)
-		{
-			int dataRowsHeight = currentY - dataStartY;
-			if (dataRowsHeight > 0)
-				DrawVerticalScrollbar(buffer, vScrollbarX, dataStartY, dataRowsHeight, bgColor);
-		}
+		var vScrollbar = GetVerticalScrollbarRect();
+		int vScrollbarX = bounds.X + vScrollbar.x;
+		if (showVScrollbar && vScrollbar.height > 0)
+			DrawVerticalScrollbar(buffer, vScrollbarX, bounds.Y + vScrollbar.y, vScrollbar.height, bgColor);
 
 		// Draw horizontal scrollbar
 		if (showHScrollbar && currentY < bounds.Bottom - Margin.Bottom)
 		{
 			FillSideMargins(currentY);
-			int hScrollWidth = contentWidth;
-			if (showVScrollbar) hScrollWidth--; // don't overlap vertical scrollbar
+			var (hScrollX, _, hScrollWidth) = GetHorizontalScrollbarRect();
+			if (currentY >= clipRect.Y && currentY < clipRect.Bottom)
+				ControlRenderingHelpers.FillRect(buffer, new LayoutRect(startX, currentY, contentWidth, 1), fgColor, effectiveBg);
 
-			DrawHorizontalScrollbar(buffer, startX, currentY, hScrollWidth, totalColumnsWidth, bgColor);
+			DrawHorizontalScrollbar(buffer, bounds.X + hScrollX, currentY, hScrollWidth, totalColumnsWidth, bgColor);
 
 			// Corner cell when both scrollbars visible
 			if (showVScrollbar)
@@ -744,7 +958,8 @@ public partial class TableControl
 		// Published once the paint is complete, so a hit test never sees half of one.
 		_geometry = new TableGeometry(contentLeft, startX - bounds.X + contentWidth - (hasBorder ? 1 : 0), effectiveHScroll, columnStarts,
 			(int[])dataColWidths.Clone(), _checkboxMode ? checkboxColWidth : 0,
-			new TableLineBands(titleLine, headerLine, dataStartY - bounds.Y, dataEndY - bounds.Y, filterBarTop, filterBarBottom));
+			new TableLineBands(titleLine, headerLine, dataStartY - bounds.Y, dataEndY - bounds.Y, filterBarTop, filterBarBottom),
+			rowBands?.ToArray());
 
 		// Apply row animation overlays (flash, highlight, fade-out)
 		if (HasActiveRowAnimations)

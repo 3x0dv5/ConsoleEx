@@ -67,14 +67,36 @@ namespace SharpConsoleUI.Controls
 
 		/// <summary>Removes the column splitter after <paramref name="afterIndex"/>, if present.</summary>
 		/// <returns>This grid, to allow fluent chaining.</returns>
-		public GridControl RemoveColumnSplitterAfter(int afterIndex) { _splitters.RemoveAll(s => s.Matches(GridSplitterOrientation.Column, afterIndex)); Invalidate(Invalidation.Relayout); return this; }
+		public GridControl RemoveColumnSplitterAfter(int afterIndex) => RemoveSplitters(s => s.Matches(GridSplitterOrientation.Column, afterIndex));
 
 		/// <summary>Removes the row splitter after <paramref name="afterIndex"/>, if present.</summary>
 		/// <returns>This grid, to allow fluent chaining.</returns>
-		public GridControl RemoveRowSplitterAfter(int afterIndex) { _splitters.RemoveAll(s => s.Matches(GridSplitterOrientation.Row, afterIndex)); Invalidate(Invalidation.Relayout); return this; }
+		public GridControl RemoveRowSplitterAfter(int afterIndex) => RemoveSplitters(s => s.Matches(GridSplitterOrientation.Row, afterIndex));
 
 		/// <summary>Removes every declared splitter from this grid.</summary>
-		public void ClearSplitters() { _splitters.Clear(); Invalidate(Invalidation.Relayout); }
+		public void ClearSplitters() => RemoveSplitters(_ => true);
+
+		private GridControl RemoveSplitters(Predicate<GridSplitter> match)
+		{
+			foreach (var splitter in _splitters.FindAll(match))
+			{
+				// A removed splitter gets no release, and cannot keep the keyboard.
+				if (ReferenceEquals(_activeDragSplitter, splitter)) EndSplitterDrag();
+				if (IsSplitterFocused(splitter)) ClearActiveSplitter();
+				_splitters.Remove(splitter);
+				splitter.OwnerGrid = null;
+			}
+
+			Invalidate(Invalidation.Relayout);
+			return this;
+		}
+
+		private void EndSplitterDrag()
+		{
+			if (_activeDragSplitter == null) return;
+			_activeDragSplitter.IsDragging = false;
+			_activeDragSplitter = null;
+		}
 
 		// ---- Keyboard nudge + real splitter focus (via FocusManager) ----
 
@@ -307,9 +329,8 @@ namespace SharpConsoleUI.Controls
 					PaintRowSplitter(buffer, bounds, clipRect, s, colSizes, rowSizes, colOffsets, rowOffsets);
 			}
 
-			// FIX #2: draw a junction glyph where a column splitter crosses a row splitter. Done after the
-			// straight runs so it overwrites whichever line was last-writer at the crossing cell. Only draw at
-			// crossings where NEITHER line was span-skipped (a cell spanning the boundary owns that cell).
+			// Resolve every crossing cell AFTER the straight runs, so whichever line wrote there last does
+			// not decide what it looks like. See PaintSplitterCrossings.
 			PaintSplitterCrossings(buffer, bounds, clipRect, colSizes, rowSizes, colOffsets, rowOffsets);
 		}
 
@@ -330,11 +351,16 @@ namespace SharpConsoleUI.Controls
 			for (int r = 0; r < rowSizes.Length; r++)
 			{
 				bool blocked = ColumnBoundaryBlockedAtRow(n, r);
-				// Draw the column glyph (║) across row r's y-range, and (when not the last row) across the row gap after it.
+				// Draw the column glyph (║) across row r's y-range, and across the row gap after it ONLY
+				// when a row splitter owns that gap - the junction pass then overwrites the crossing cell
+				// with '╬'. Without a row splitter there is nothing to cross: running the line through the
+				// gap would visually join two regions the grid does not connect, and no junction would ever
+				// be drawn over it. Reported from LazyDotIDE, where hiding the bottom panel removes its row
+				// splitter and the vertical ran on past the boundary.
 				int rowTop = bounds.Y + rowOffsets[r];
-				int rowEndExclusive = (r < rowSizes.Length - 1)
+				int rowEndExclusive = (r < rowSizes.Length - 1 && HasRowSplitterAfter(r))
 					? bounds.Y + rowOffsets[r + 1]                  // include the row gap after r
-					: bounds.Y + rowOffsets[r] + rowSizes[r];        // last row: no trailing gap
+					: bounds.Y + rowOffsets[r] + rowSizes[r];        // stop at the row's own edge
 				if (blocked) continue;
 				drewAny = true;
 				for (int y = rowTop; y < rowEndExclusive && y < botY; y++)
@@ -372,10 +398,13 @@ namespace SharpConsoleUI.Controls
 			for (int c = 0; c < colSizes.Length; c++)
 			{
 				bool blocked = RowBoundaryBlockedAtColumn(n, c);
+				// Same rule as the column run, in the other axis: cross the column gap after c only when
+				// a column splitter owns it, so a horizontal line never runs through a boundary that has
+				// no handle and no junction.
 				int colLeft = bounds.X + colOffsets[c];
-				int colEndExclusive = (c < colSizes.Length - 1)
+				int colEndExclusive = (c < colSizes.Length - 1 && HasColumnSplitterAfter(c))
 					? bounds.X + colOffsets[c + 1]                  // include the column gap after c
-					: bounds.X + colOffsets[c] + colSizes[c];        // last column: no trailing gap
+					: bounds.X + colOffsets[c] + colSizes[c];        // stop at the column's own edge
 				if (blocked) continue;
 				drewAny = true;
 				for (int x = colLeft; x < colEndExclusive && x < rightX; x++)
@@ -418,8 +447,14 @@ namespace SharpConsoleUI.Controls
 			return false;
 		}
 
-		// FIX #2: write the '╬' junction at every (column-splitter, row-splitter) crossing that is drawn
-		// (i.e. neither line was span-skipped at that crossing). Uses the row splitter's resolved colour.
+		// Draw a T at every (column-splitter, row-splitter) crossing: the vertical boundary ENDS at the
+		// horizontal one, so the junction is '╩', not a cross.
+		//
+		// '╬' was the obvious choice and was wrong in practice: it carries its vertical strokes the full
+		// height of the cell while '═' sits high in its own, so the lower stroke hung below the line and
+		// the vertical read as running straight through a boundary it stops at. The cells were always
+		// right; the glyph was not. A T says what the layout actually does, and has no stroke below the
+		// line to hang.
 		private void PaintSplitterCrossings(CharacterBuffer buffer, LayoutRect bounds, LayoutRect clipRect,
 			int[] colSizes, int[] rowSizes, int[] colOffsets, int[] rowOffsets)
 		{
@@ -441,11 +476,33 @@ namespace SharpConsoleUI.Controls
 					// row.AfterIndex. A spanning cell only ever covers track cells, never the gap rows/cols,
 					// so a real crossing in the gap is never span-blocked — draw the junction.
 					if (gapX < clipRect.X || gapX >= clipRect.Right || gapY < clipRect.Y || gapY >= clipRect.Bottom) continue;
-					// The junction follows whichever crossing handle is highlighted (so it bolds/brightens with the
+					// The crossing follows whichever handle is highlighted (so it bolds/brightens with the
 					// active drag/focus), else the row handle's idle colour.
 					var active = IsSplitterHighlighted(col) ? col : row;
 					var (fg, bg) = ResolveSplitterColors(active);
-					WriteSplitterGlyph(buffer, gapX, gapY, ControlDefaults.GridSplitterCrossGlyph, active, fg, bg);
+
+					// Which glyph depends on which of the four arms actually carry a line here.
+					// A fixed cross or a fixed T both draw arms into space: at the edge of a row
+					// splitter that is blocked under a spanning cell, the horizontal runs one way
+					// only, and a cross put a stub into the blocked side while a T cut the
+					// vertical that carried on below.
+					//
+					// The row splitter is drawn in the columns it is not blocked at, so the
+					// horizontal reaches LEFT from the crossing when the column before the
+					// boundary is unblocked, and RIGHT when the column after it is. The column
+					// splitter is drawn in the rows it is not blocked at, likewise above and below.
+					bool up = !ColumnBoundaryBlockedAtRow(col.AfterIndex, row.AfterIndex);
+					bool down = !ColumnBoundaryBlockedAtRow(col.AfterIndex, row.AfterIndex + 1);
+					bool left = !RowBoundaryBlockedAtColumn(row.AfterIndex, col.AfterIndex);
+					bool right = !RowBoundaryBlockedAtColumn(row.AfterIndex, col.AfterIndex + 1);
+
+					// Reuses the gridline resolver, which already maps four arms onto the cross,
+					// tee and corner of a BoxChars set. Splitters draw double-line, so it gets
+					// BoxChars.Double; a single-line caller would get the single-line set from the
+					// same table, so the two stay in step by construction.
+					char glyph = ResolveJunctionGlyph(Drawing.BoxChars.Double, up, down, left, right);
+
+					WriteSplitterGlyph(buffer, gapX, gapY, glyph, active, fg, bg);
 				}
 			}
 		}
@@ -474,12 +531,20 @@ namespace SharpConsoleUI.Controls
 			int WinCoordFor(GridSplitter s) =>
 				s.Orientation == GridSplitterOrientation.Column ? args.WindowPosition.X : args.WindowPosition.Y;
 
+			// A press that is not motion starts something new: the release of the last drag went elsewhere,
+			// to a dialog that opened over it for one.
+			if (args.HasFlag(MouseFlags.Button1Pressed)
+				&& !args.HasAnyFlag(MouseFlags.ReportMousePosition, MouseFlags.Button1Dragged)
+				&& _activeDragSplitter != null)
+			{
+				EndSplitterDrag();
+			}
+
 			if (_activeDragSplitter != null)
 			{
 				if (args.HasFlag(MouseFlags.Button1Released))
 				{
-					_activeDragSplitter.IsDragging = false;
-					_activeDragSplitter = null;
+					EndSplitterDrag();
 					Invalidate(Invalidation.Repaint);
 					args.Handled = true;
 					return true;
@@ -538,8 +603,7 @@ namespace SharpConsoleUI.Controls
 				if (i < 0 || i >= ColumnDefinitions.Count - 1 || i >= colSizes.Length - 1) return false;
 				var (a, b) = GridSplitterResize.ApplyResize(
 					ColumnDefinitions[i], ColumnDefinitions[i + 1], deltaCells, colSizes[i], colSizes[i + 1]);
-				ColumnDefinitions[i] = a;
-				ColumnDefinitions[i + 1] = b;
+				ApplySplit(ColumnDefinitions, colSizes, i, a, b);
 			}
 			else
 			{
@@ -547,10 +611,40 @@ namespace SharpConsoleUI.Controls
 				if (i < 0 || i >= RowDefinitions.Count - 1 || i >= rowSizes.Length - 1) return false;
 				var (a, b) = GridSplitterResize.ApplyResize(
 					RowDefinitions[i], RowDefinitions[i + 1], deltaCells, rowSizes[i], rowSizes[i + 1]);
-				RowDefinitions[i] = a;
-				RowDefinitions[i + 1] = b;
+				ApplySplit(RowDefinitions, rowSizes, i, a, b);
 			}
 			return true;
+		}
+
+		/// <summary>
+		/// Stores a resized pair. A star track shares its space with every other star track, so when the
+		/// pair's fixed track changes, its star is reweighted to take the whole difference: the others keep
+		/// their size and the edge lands where it was dragged.
+		/// </summary>
+		private static void ApplySplit(IList<GridLength> tracks, IReadOnlyList<int> sizes, int first, GridLength a, GridLength b)
+		{
+			int star = a.Type == GridUnitType.Star ? first : first + 1;
+			int other = star == first ? first + 1 : first;
+			var (starTrack, fixedTrack) = star == first ? (a, b) : (b, a);
+
+			if (starTrack.Type == GridUnitType.Star && fixedTrack.Type == GridUnitType.Fixed)
+			{
+				double otherWeight = 0;
+				int otherSize = 0;
+				for (int i = 0; i < tracks.Count && i < sizes.Count; i++)
+				{
+					if (i == star || tracks[i].Type != GridUnitType.Star) continue;
+					otherWeight += tracks[i].Weight;
+					otherSize += sizes[i];
+				}
+
+				double size = sizes[star] + sizes[other] - fixedTrack.Value;
+				if (otherSize > 0 && otherWeight > 0 && size > 0)
+					starTrack = GridLength.Star(otherWeight * size / otherSize, starTrack.Min, starTrack.Max);
+			}
+
+			tracks[star] = starTrack;
+			tracks[other] = fixedTrack;
 		}
 
 		/// <summary>Test-only: absolute screen X of a column splitter handle (window border + grid origin + handle).</summary>

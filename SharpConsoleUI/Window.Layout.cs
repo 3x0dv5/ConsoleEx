@@ -123,7 +123,7 @@ namespace SharpConsoleUI
 			// desktop portal buffer, we use a buffer that covers the full window content area
 			// with BufferOrigin at the window's screen content origin.
 			int contentOriginX = ContentOrigin.X;
-			int contentOriginY = ContentOrigin.Y;
+			int contentOriginY = ContentOrigin.Y + _windowSystem!.DesktopUpperLeft.Y; // desktop rows to screen rows
 			int contentWidth = ContentWidth;
 			int contentHeight = ContentHeight;
 
@@ -310,7 +310,6 @@ namespace SharpConsoleUI
 			_topStickyHeight = 0;
 			_bottomStickyLines.Clear();
 			_bottomStickyHeight = 0;
-			_controlPositions.Clear();
 		}
 
 		#endregion

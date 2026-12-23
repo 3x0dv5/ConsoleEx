@@ -452,7 +452,10 @@ namespace SharpConsoleUI.Rendering
 				var intersection = Rectangle.Intersect(windowScreenRect, clippedRect);
 				if (window.BorderRenderer != null)
 				{
-					window.BorderRenderer.RenderBorders(new List<Rectangle> { intersection });
+					// RenderBorders takes desktop coordinates and adds the offset itself.
+					var desktopIntersection = intersection;
+					desktopIntersection.Offset(0, -desktopUpperLeft.Y);
+					window.BorderRenderer.RenderBorders(new List<Rectangle> { desktopIntersection });
 				}
 
 				// Re-blit content from cached buffer
@@ -460,11 +463,11 @@ namespace SharpConsoleUI.Rendering
 				if (buffer == null)
 					continue;
 
-				// Content area is inside the window borders (Left+1, Top+1) to (Left+Width-1, Top+Height-1)
-				int contentScreenLeft = window.Left + 1;
-				int contentScreenTop = window.Top + desktopUpperLeft.Y + 1;
-				int contentScreenRight = window.Left + window.Width - 1;
-				int contentScreenBottom = window.Top + desktopUpperLeft.Y + window.Height - 1;
+				// The content area is whatever this window's own frame and padding leave of it.
+				int contentScreenLeft = window.Left + window.InsetLeft;
+				int contentScreenTop = window.Top + desktopUpperLeft.Y + window.InsetTop;
+				int contentScreenRight = Math.Min(window.Left + window.Width - window.InsetRight, contentScreenLeft + buffer.Width);
+				int contentScreenBottom = window.Top + desktopUpperLeft.Y + window.Height - window.InsetBottom;
 
 				// Intersect content area with the region to restore
 				int srcLeft = Math.Max(contentScreenLeft, clippedRect.Left);
@@ -719,7 +722,17 @@ namespace SharpConsoleUI.Rendering
 			lastVisible = currentlyVisible;
 
 			if (!currentlyVisible)
+			{
+				// A hidden panel has nothing to paint, but its dirty flag still has to be
+				// answered. IsStatusBarDirty() is one of the main loop's shouldRender terms and
+				// does not ask whether a panel is visible, while the flag itself is cleared only
+				// by Panel.Render. Returning here without clearing it left the term true for the
+				// life of the process, so the loop rendered at the frame cap forever - laying out
+				// and compositing frames that wrote nothing - and hiding a panel was enough to
+				// start it, since the Visible setter marks it dirty on the way out.
+				panel?.ClearDirty();
 				return;
+			}
 
 			if (!panel!.IsDirty)
 				return;
@@ -751,6 +764,11 @@ namespace SharpConsoleUI.Rendering
 		{
 			foreach (var otherWindow in _windowSystemContext.Windows.Values)
 			{
+				// Neither of these hides what is beneath it: a minimized window keeps its bounds but
+				// is not on screen, and a translucent one shows the window through itself.
+				if (otherWindow.State == WindowState.Minimized || otherWindow.BackgroundColor.A < 255)
+					continue;
+
 				if (otherWindow != window && _renderer.IsOverlapping(window, otherWindow) && otherWindow.ZIndex > window.ZIndex)
 				{
 					if (otherWindow.Left <= window.Left && otherWindow.Top <= window.Top &&

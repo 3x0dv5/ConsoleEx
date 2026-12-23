@@ -193,6 +193,12 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 
 	// Which data rows are displayed, in what order: one map for sort and filter together
 	private readonly TableRowView _rowView = new();
+
+	/// <summary>
+	/// How tall each wrapping row is, remembered between frames. Never consulted while no column
+	/// wraps, which is what keeps the single-line table free of per-row measuring.
+	/// </summary>
+	private readonly TableRowHeightCache _rowHeights = new();
 	// Above zero while ComputeDisplayRows or ResolveHidden/RemovedSelectedRow runs, when the rows must not change
 	private int _displayRowsHookDepth;
 
@@ -334,6 +340,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 			if (_readOnly != value)
 			{
 				_readOnly = value;
+				if (value) CancelEdit();
 				OnPropertyChanged();
 				Invalidate(Invalidation.Repaint);
 			}
@@ -490,6 +497,9 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		get => _dataSource;
 		set
 		{
+			// The cell being edited belongs to the source that is going away.
+			CancelEdit();
+
 			if (_dataSource != null)
 				_dataSource.CollectionChanged -= OnDataSourceCollectionChanged;
 
@@ -515,7 +525,9 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 			EndRowGestures();
 			_filterMode = FilterMode.None;
 			_filterBuffer = string.Empty;
+			_filterCursorPosition = 0;
 			_activeFilter = null;
+			_unfilteredRowCount = 0;
 
 			// Back to the table's own rows: ComputeDisplayRows decides which are displayed, as after
 			// any other change to what is shown, so a derived table hiding rows of its own is asked.
@@ -567,23 +579,42 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 			// must not, because an evicting buffer rebuilds through this same path on every append.
 			if (_selectedRowIndex >= 0)
 				ResetSelectionToFirstRow(resetScroll: false);
-			_scrollOffset = Math.Clamp(_scrollOffset, 0, Math.Max(0, RowCount - GetVisibleRowCount()));
+			ClampScrollOffset();
 		}
 		else
 		{
+			if (e.Action == NotifyCollectionChangedAction.Add)
+				ShiftSelectionForInsertedRows(e.NewStartingIndex, e.NewItems?.Count ?? 0);
 			int rowCount = RowCount;
 			int oldIndex = _selectedRowIndex;
 			if (_selectedRowIndex >= rowCount)
 				_selectedRowIndex = rowCount - 1;
 			_selectedRowIndices.RemoveWhere(index => index >= rowCount);
-			_scrollOffset = Math.Clamp(_scrollOffset, 0, Math.Max(0, rowCount - GetVisibleRowCount()));
+			ClampScrollOffset();
 			// Rows removed off the end can drag the cursor onto a different row.
 			if (_selectedRowIndex != oldIndex)
 				RaiseSelectedRowChanged();
 		}
 		InvalidateColumnWidths();
 		_measurementCache.InvalidateCache();
+		_rowHeights.InvalidateAll();
 		Invalidate(Invalidation.Relayout);
+	}
+
+	/// <summary>Keeps the cursor and the selection on their rows when others are inserted above them.</summary>
+	/// <remarks>Under a filter map the source's index is not the displayed one, so nothing is moved.</remarks>
+	private void ShiftSelectionForInsertedRows(int index, int count)
+	{
+		if (index < 0 || count <= 0 || _rowView.Map != null) return;
+
+		if (_selectedRowIndex >= index)
+			_selectedRowIndex += count;
+		if (_selectedRowIndices.Any(row => row >= index))
+		{
+			var moved = _selectedRowIndices.Select(row => row >= index ? row + count : row).ToList();
+			_selectedRowIndices.Clear();
+			_selectedRowIndices.UnionWith(moved);
+		}
 	}
 
 	#endregion
@@ -654,6 +685,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		}
 		InvalidateColumnWidths();
 		_measurementCache.InvalidateCache();
+		_rowHeights.InvalidateAll();
 		Invalidate(Invalidation.Relayout);
 	}
 
@@ -667,6 +699,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		lock (_tableLock) { column.Owner = this; _columns.Add(column); _rowView.RecordReset(); }
 		InvalidateColumnWidths();
 		_measurementCache.InvalidateCache();
+		_rowHeights.InvalidateAll();
 		Invalidate(Invalidation.Relayout);
 	}
 
@@ -688,6 +721,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		}
 		InvalidateColumnWidths();
 		_measurementCache.InvalidateCache();
+		_rowHeights.InvalidateAll();
 		Invalidate(Invalidation.Relayout);
 	}
 
@@ -705,6 +739,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		}
 		InvalidateColumnWidths();
 		_measurementCache.InvalidateCache();
+		_rowHeights.InvalidateAll();
 		Invalidate(Invalidation.Relayout);
 	}
 
@@ -933,8 +968,105 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 			InvalidateColumnWidths();
 			// A renamed header changes what a column-specific filter matches.
 			lock (_tableLock) { _rowView.RecordReset(); }
+
+			// Wrap, MaxLines and Width all change how tall a row needs to be, and all three
+			// arrive here as width-affecting. The heights are measured at specific widths, so
+			// every remembered answer is now about a layout that no longer applies.
+			_rowHeights.InvalidateAll();
 		}
 		Container?.Invalidate(mode);
+	}
+
+	/// <summary>
+	/// Whether any column wraps, which is what decides between the measured row-height path and
+	/// the one-line-per-row arithmetic the table has always used.
+	/// </summary>
+	/// <remarks>
+	/// A table with no wrapping column must behave exactly as it did before wrapping existed, so
+	/// this guard is checked before anything consults the height cache. DataSource mode has no
+	/// TableColumn objects and so can never wrap.
+	/// </remarks>
+	private VerticalAlignment _cellVerticalAlignment = VerticalAlignment.Top;
+
+	/// <summary>
+	/// Gets or sets where cells sit in a row taller than one line, for every column that does not
+	/// set its own <see cref="TableColumn.VerticalAlignment"/>. Default is
+	/// <see cref="VerticalAlignment.Top"/>.
+	/// </summary>
+	/// <remarks>
+	/// Only has an effect once a wrapping column can make a row taller than one line. Saves
+	/// repeating the same alignment on every column of a table whose cells are mostly short beside
+	/// one that wraps, which is the usual shape.
+	/// </remarks>
+	public VerticalAlignment CellVerticalAlignment
+	{
+		get => _cellVerticalAlignment;
+		set
+		{
+			if (_cellVerticalAlignment == value) return;
+			_cellVerticalAlignment = value;
+			OnPropertyChanged();
+			Invalidate(Invalidation.Repaint);
+		}
+	}
+
+	/// <summary>
+	/// How many row heights have actually been measured since this table was created, cache hits
+	/// excluded. Test-visible: this is what proves a large table measures only what it paints.
+	/// </summary>
+	internal int MeasuredRowHeightCountForTest => _rowHeights.MeasureCount;
+
+	internal bool HasWrappingColumns
+	{
+		get
+		{
+			if (_dataSource != null) return false;
+			lock (_tableLock)
+			{
+				for (int c = 0; c < _columns.Count; c++)
+					if (_columns[c].Wrap) return true;
+			}
+			return false;
+		}
+	}
+
+	/// <summary>
+	/// How many lines a row occupies: 1 unless a wrapping column makes it taller.
+	/// </summary>
+	/// <param name="displayRow">The row, in display order.</param>
+	/// <remarks>
+	/// Cached by DATA index, not display index. A sort, a filter or a tree expansion remaps
+	/// display positions to different rows without any cell changing, so a cache keyed by display
+	/// index answers with the height of whatever used to sit there: a filtered table measured its
+	/// rows at the pre-filter heights and clipped them. The data index follows the row, so there
+	/// is no display-map change that has to remember to invalidate this - and there are fourteen
+	/// places that change it.
+	/// </remarks>
+	internal int GetRowHeight(int displayRow)
+	{
+		if (!HasWrappingColumns) return 1;
+
+		// Indexed under the lock rather than copied: this is called once per row examined, and
+		// GetVisibleRowCount is called several times a frame, so copying the row list here cost a
+		// full copy of the table per row on the paint path.
+		int dataRow = _rowView.MapDisplayToData(displayRow);
+
+		List<TableColumn> cols;
+		IList<string> cells;
+		lock (_tableLock)
+		{
+			if (dataRow < 0 || dataRow >= _rows.Count) return 1;
+			cols = _columns.ToList();
+			cells = _rows[dataRow].Cells;
+		}
+
+		// The widths the last paint used. Before the first paint they are 0, and a 0-wide column
+		// wraps to nothing, so the row is one line until there is a real layout to measure
+		// against - which is the right answer for a table that has not been drawn yet.
+		var widths = new int[cols.Count];
+		for (int c = 0; c < cols.Count; c++) widths[c] = cols[c].RenderedWidth;
+
+		return _rowHeights.GetHeight(dataRow, widths, _ => cells, cols);
 	}
 
 	/// <summary>
@@ -954,6 +1086,12 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		{
 			InvalidateColumnWidths();
 			lock (_tableLock) { _rowView.RecordReset(); }
+
+			// New cell text wraps to a different number of lines, so this row's remembered
+			// height is about content it no longer holds. RecordReset above has already
+			// invalidated the display map, so which display index this row now sits at is not
+			// knowable here; drop every height rather than guess at one.
+			_rowHeights.InvalidateAll();
 		}
 		Container?.Invalidate(mode);
 
@@ -1068,6 +1206,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 			bool hasBorder = _borderStyle != BorderStyle.None;
 			if (hasBorder) total += geometry.ColumnCount + 1;
 			else if (_columnSeparator.HasValue) total += Math.Max(0, geometry.ColumnCount - 1) * SeparatorWidth;
+			if (geometry.CheckboxWidth > 0) total += geometry.CheckboxWidth + (hasBorder ? 1 : 0);
 			return total;
 		}
 
@@ -1164,6 +1303,7 @@ public partial class TableControl : BaseControl, IInteractiveControl, IFocusable
 		_hThumbDragging = false;
 		_isRowDragSelecting = false;
 		_ctrlDragBaseSelection = null;
+		CancelRowAnimations();
 
 		if (_dataSource != null)
 			_dataSource.CollectionChanged -= OnDataSourceCollectionChanged;

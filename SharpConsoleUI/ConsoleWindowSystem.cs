@@ -40,7 +40,6 @@ namespace SharpConsoleUI
 		#region Fields
 
 		private readonly Renderer _renderer;
-		private readonly object _renderLock = new();
 		private readonly object _consoleLock = new(); // Shared lock for ALL Console I/O operations
 		private readonly VisibleRegions _visibleRegions;
 
@@ -192,6 +191,16 @@ namespace SharpConsoleUI
 			lock (_repaintLock) { _repaintSchedules.Remove(schedule); }
 		}
 
+		/// <summary>Test-only: how many periodic repaints are currently registered.</summary>
+		/// <remarks>
+		/// Each live schedule forces a frame at its interval whether or not anything on screen
+		/// changed, so "nothing is scheduled" is the observable form of "the loop can settle".
+		/// </remarks>
+		internal int RepaintScheduleCount
+		{
+			get { lock (_repaintLock) { return _repaintSchedules.Count; } }
+		}
+
 		/// <summary>
 		/// Runs whichever schedules are due. Called once per frame.
 		/// </summary>
@@ -287,6 +296,10 @@ namespace SharpConsoleUI
 		{
 			long start = ConsoleDriver.FrameNumber;
 
+			// An idle loop composes nothing, so ask for the frame rather than hope something else does.
+			if (_running)
+				EnqueueOnUIThread(() => Render.DesktopNeedsRender = true, "diagnostics.waitForFrame");
+
 			while (ConsoleDriver.FrameNumber <= start)
 			{
 				cancellationToken.ThrowIfCancellationRequested();
@@ -359,10 +372,17 @@ namespace SharpConsoleUI
 		// StartHostedCore() sets them and StopHostedCore() consumes them.
 		private SynchronizationContext? _previousSyncContext;
 		private bool _installedSyncContext;
-		private bool _hostedStopped;
+		private volatile bool _hostedStopped;
+		private volatile bool _shutDown;
+
+		/// <summary>True once a loop that was running has stopped, and until another one starts.</summary>
+		internal bool LoopHasEnded => _hostedStopped;
 
 		// Frame rate limiting (configured via ConsoleWindowSystemOptions)
 		private DateTime _lastRenderTime = DateTime.UtcNow;
+
+		/// <summary>When the loop last ticked, on the machine clock.</summary>
+		private DateTime _lastTickTime = DateTime.UtcNow;
 
 		/// <summary>When animations were last advanced.</summary>
 		/// <remarks>
@@ -383,6 +403,7 @@ namespace SharpConsoleUI
 		// Event handlers stored for proper cleanup
 		private EventHandler<ConsoleKeyInfo>? _keyPressedHandler;
 		private EventHandler<string>? _pasteHandler;
+		private EventHandler<Core.TerminalFocusEventArgs>? _focusHandler;
 		private EventHandler<Size>? _screenResizedHandler;
 
 		// Logging service - created first so other services can use it
@@ -860,9 +881,12 @@ namespace SharpConsoleUI
 		}
 
 		private Diagnostics.Socket.DiagnosticsServer? _diagnosticsServer;
+		private Diagnostics.Socket.DiagnosticsConsent.Decision _diagnosticsDecision;
+		private bool _diagnosticsClosedWithLoop;
 
 		private void StartDiagnosticsSocket(Diagnostics.Socket.DiagnosticsConsent.Decision decision)
 		{
+			_diagnosticsDecision = decision;
 			if (!decision.Allowed)
 			{
 				// A denial that the user chose, or that the non-interactive rule made for
@@ -1116,6 +1140,32 @@ namespace SharpConsoleUI
 		}
 
 		/// <summary>
+		/// Raised for every mouse event before any panel, portal, window or control sees it, after the
+		/// framework has added its gestures (clicks, double clicks, drags) to what the driver reported.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// The arguments carry the event in screen coordinates (<see cref="Events.MouseEventArgs.Position"/>,
+		/// <see cref="Events.MouseEventArgs.AbsolutePosition"/> and
+		/// <see cref="Events.MouseEventArgs.WindowPosition"/> are all the screen cell). Set
+		/// <see cref="Events.MouseEventArgs.Handled"/> to stop the event there, or replace
+		/// <see cref="Events.MouseEventArgs.Flags"/> to change what the rest of dispatch sees: for example,
+		/// to take the button flags off a press the application has answered itself while still letting the
+		/// movement through.
+		/// </para>
+		/// <para>
+		/// Raised on the UI thread, like every other mouse handler, so windows and controls can be changed
+		/// directly. A handler that blocks holds up the whole application.
+		/// The window equivalent for keys is <see cref="Window.PreviewKeyPressed"/>.
+		/// </para>
+		/// </remarks>
+		public event EventHandler<Events.MouseEventArgs>? PreviewMouseEvent;
+
+		internal bool HasPreviewMouseHandlers => PreviewMouseEvent != null;
+
+		internal void RaisePreviewMouseEvent(Events.MouseEventArgs args) => PreviewMouseEvent?.Invoke(this, args);
+
+		/// <summary>
 		/// Raised on the watchdog timer thread when the main loop blocks past the unresponsive
 		/// threshold. Handlers MUST be thread-safe and MUST NOT touch the UI. Set
 		/// <see cref="Core.UnresponsiveEventArgs.ShowBanner"/> = false to own the display.
@@ -1135,6 +1185,16 @@ namespace SharpConsoleUI
 		/// low-level <see cref="IConsoleDriver.ScreenResized"/>.
 		/// </summary>
 		public event EventHandler<Size>? WindowResized;
+
+		/// <summary>
+		/// Raised on the UI thread when the terminal's own window gains or loses the desktop's focus.
+		/// </summary>
+		/// <remarks>
+		/// Fires only when the driver reports focus: for <see cref="NetConsoleDriver"/>, set
+		/// <see cref="NetConsoleDriverOptions.ReportFocus"/>. A terminal that does not support
+		/// DEC mode 1004 never raises it, so treat silence as "unknown", not as "focused".
+		/// </remarks>
+		public event EventHandler<Core.TerminalFocusEventArgs>? TerminalFocusChanged;
 
 		/// <summary>
 		/// Gets the rendering diagnostics system for testing and debugging.
@@ -1251,6 +1311,25 @@ namespace SharpConsoleUI
 		/// </summary>
 		public bool SynchronizationContextInstalled { get; private set; }
 
+		/// <summary>
+		/// Whether work has to be handed to the UI thread: the loop is running, and this is not its thread.
+		/// </summary>
+		internal bool MustMarshalToUIThread => _uiThreadId != -1 && !LoopHasEnded && !IsOnUIThread;
+
+		/// <summary>
+		/// Runs work where windows may be touched: on the UI thread, or here when this is it or no loop runs.
+		/// </summary>
+		internal void RunOnUIThread(Action work, string label)
+		{
+			if (MustMarshalToUIThread) EnqueueOnUIThread(work, label);
+			else work();
+		}
+
+		/// <summary>
+		/// Tells the watchdog the loop is getting through its work, between pieces of a long stretch of it.
+		/// </summary>
+		internal void ReportProgress() => _watchdog.Heartbeat();
+
 		/// <summary>Throws if the caller is not on the UI thread.</summary>
 		public void VerifyAccess()
 		{
@@ -1302,10 +1381,22 @@ namespace SharpConsoleUI
 		/// framework's resize handler exactly as <see cref="Run"/> does, without starting the blocking main
 		/// loop. Lets headless tests drive the full resize path. Idempotent within a test's lifetime.
 		/// </summary>
+		private void SubscribeTerminalFocus()
+		{
+			if (_focusHandler != null) return;
+			// The driver raises it on its input thread; handlers get it on the UI thread.
+			_focusHandler = (_, e) => EnqueueOnUIThread(() => TerminalFocusChanged?.Invoke(this, e), "terminal:focus");
+			_consoleDriver.FocusChanged += _focusHandler;
+		}
+
+		/// <summary>Subscribes to the driver's focus reports as <see cref="Run"/> does, without the main loop.</summary>
+		internal void WireTerminalFocusForTest() => SubscribeTerminalFocus();
+
 		internal void WireScreenResizeForTest()
 		{
 			if (_screenResizedHandler != null) return;
 			_screenResizedHandler = HandleScreenResize;
+			Positioning.NoteDesktopSize();
 			_consoleDriver.ScreenResized += _screenResizedHandler;
 		}
 
@@ -1427,8 +1518,29 @@ namespace SharpConsoleUI
 		/// <summary>The one-time startup shared by <see cref="Run"/> and <see cref="BeginHosted"/>.</summary>
 		private void StartHostedCore()
 		{
+			try
+			{
+				StartHostedCoreUnguarded();
+			}
+			catch
+			{
+				// The driver may already have switched the terminal to raw mode and the alternate
+				// screen. The caller gets the exception; the user gets their terminal back.
+				StopHostedCore();
+				throw;
+			}
+		}
+
+		private void StartHostedCoreUnguarded()
+		{
 			_hostedStopped = false;
-			_logService.LogInfo("Console window system starting", "System");
+
+			if (_diagnosticsClosedWithLoop)
+			{
+				_diagnosticsClosedWithLoop = false;
+				StartDiagnosticsSocket(_diagnosticsDecision);
+			}
+
 			_running = true;
 
 			// Capture the UI (main-loop) thread so IsOnUIThread / InvokeAsync work regardless of
@@ -1444,7 +1556,7 @@ namespace SharpConsoleUI
 			{
 				_previousSyncContext = SynchronizationContext.Current;
 				SynchronizationContext.SetSynchronizationContext(
-					new Core.ConsoleUISynchronizationContext(EnqueueOnUIThread, () => IsOnUIThread));
+					new Core.ConsoleUISynchronizationContext(EnqueueOnUIThread, () => IsOnUIThread, () => LoopHasEnded));
 				_installedSyncContext = true;
 			}
 
@@ -1461,6 +1573,9 @@ namespace SharpConsoleUI
 			_pasteHandler = (_, text) => _inputStateService.EnqueuePaste(text);
 			_consoleDriver.Paste += _pasteHandler;
 
+			SubscribeTerminalFocus();
+
+			Positioning.NoteDesktopSize();
 			_screenResizedHandler = HandleScreenResize;
 			_consoleDriver.ScreenResized += _screenResizedHandler;
 
@@ -1550,7 +1665,7 @@ namespace SharpConsoleUI
 			_ = ShowPipedInputDialogAsync(capture);
 		}
 
-		private async Task ShowPipedInputDialogAsync(Core.PipedInputCapture capture)
+		internal async Task ShowPipedInputDialogAsync(Core.PipedInputCapture capture)
 		{
 			try
 			{
@@ -1562,7 +1677,9 @@ namespace SharpConsoleUI
 
 				if (!_running || capture.IsCompleted) return;
 
-				await Dialogs.Dialogs.RunWithProgressAsync<object?>(
+				// Building the dialog adds a window, which belongs to the loop thread; the await above
+				// resumed on the pool. Only the build is marshalled - its completion is awaited here.
+				var completion = await InvokeAsync(() => Dialogs.Dialogs.RunWithProgressAsync<object?>(
 					this,
 					_pipedInputOptions.DialogTitle,
 					_pipedInputOptions.DialogMessage,
@@ -1575,7 +1692,8 @@ namespace SharpConsoleUI
 							await Task.WhenAny(capture.Completion, cancelled.Task).ConfigureAwait(false);
 
 						return (object?)null;
-					}).ConfigureAwait(false);
+					}), "system:pipedInputDialog").ConfigureAwait(false);
+				await completion.ConfigureAwait(false);
 			}
 			catch (Exception ex)
 			{
@@ -1646,11 +1764,14 @@ namespace SharpConsoleUI
 
 			_lastAnimationTime = now;
 
-			// Advance drag-select autoscroll (independent of EnableAnimations).
+			// Advance drag-select autoscroll (independent of EnableAnimations). Per TICK, for the reason
+			// given above: an idle spell is not time spent dragging.
 			if (DragAutoScrollActive)
 			{
-				StepDragAutoScroll(elapsed);
+				StepDragAutoScroll((machineNow - _lastTickTime).TotalMilliseconds);
 			}
+
+			_lastTickTime = machineNow;
 
 			// Advance inline [spinner] markup. ShouldKeepRendering below only keeps the loop calling
 			// UpdateDisplay; it does not dirty any window, and RenderWindows skips a clean one. Tick
@@ -1779,6 +1900,10 @@ namespace SharpConsoleUI
 			// The hosted session has ended — the resolved async model no longer applies.
 			SynchronizationContextInstalled = false;
 
+			// Ctrl+Q and RequestExit end the loop without anyone calling Shutdown, so what must not
+			// outlive the loop is released here. Everything released is taken up again by the next start.
+			UnsubscribeDriverEvents();
+
 			// ALWAYS restore console state (mouse mode, cursor, etc.)
 			// This ensures the terminal is usable even if the app crashes
 			try
@@ -1788,6 +1913,24 @@ namespace SharpConsoleUI
 			catch
 			{
 				// Ignore cleanup errors - we're already exiting
+			}
+
+			if (_shutDown) return; // Shutdown has already closed the socket and saved the registry
+
+			if (_diagnosticsServer != null)
+			{
+				_diagnosticsServer.Dispose();
+				_diagnosticsServer = null;
+				_diagnosticsClosedWithLoop = true;
+			}
+
+			try
+			{
+				_registryStateService?.Save();
+			}
+			catch (Exception ex)
+			{
+				_logService.LogError("Registry could not be saved on exit", ex, "System");
 			}
 		}
 
@@ -1972,17 +2115,9 @@ namespace SharpConsoleUI
 			return session;
 		}
 
-		/// <summary>
-		/// Gracefully shuts down the console window system with the specified exit code
-		/// </summary>
-		/// <param name="exitCode">The exit code to return</param>
-		public void Shutdown(int exitCode = 0)
+		/// <summary>Detaches from everything <see cref="StartHostedCoreUnguarded"/> subscribed to.</summary>
+		private void UnsubscribeDriverEvents()
 		{
-			_logService.LogDebug($"Console window system shutting down (exit code: {exitCode})");
-			_exitCode = exitCode;
-			_running = false;
-
-			// Unsubscribe from console driver events to prevent memory leaks
 			if (_keyPressedHandler != null)
 			{
 				Input.UnregisterEventHandlers(_keyPressedHandler);
@@ -1995,11 +2130,32 @@ namespace SharpConsoleUI
 				_pasteHandler = null;
 			}
 
+			if (_focusHandler != null)
+			{
+				_consoleDriver.FocusChanged -= _focusHandler;
+				_focusHandler = null;
+			}
+
 			if (_screenResizedHandler != null)
 			{
 				_consoleDriver.ScreenResized -= _screenResizedHandler;
 				_screenResizedHandler = null;
 			}
+		}
+
+		/// <summary>
+		/// Gracefully shuts down the console window system with the specified exit code
+		/// </summary>
+		/// <param name="exitCode">The exit code to return</param>
+		public void Shutdown(int exitCode = 0)
+		{
+			_logService.LogDebug($"Console window system shutting down (exit code: {exitCode})");
+			_exitCode = exitCode;
+			_running = false;
+
+			_shutDown = true;
+
+			UnsubscribeDriverEvents();
 
 			// Dispose desktop background service (stops animation timer)
 			_desktopBackgroundService.Dispose();
@@ -2022,32 +2178,15 @@ namespace SharpConsoleUI
 		/// <summary>
 		/// Scans the input queue for emergency exit keys (Ctrl+Q or Ctrl+C).
 		/// Called by the watchdog on its timer thread when the main loop is stale.
-		/// Re-enqueue triggers spurious wake/event callbacks, but the main loop
-		/// is stuck anyway so these are harmless — they'll be processed if/when
-		/// the main loop recovers.
+		/// It only looks: the keys stay where they are, in their place among the
+		/// clicks, for the main loop to handle if it recovers.
 		/// </summary>
 		private bool ScanInputQueueForEmergencyExit()
 		{
-			var requeue = new List<ConsoleKeyInfo>();
-			bool found = false;
-			int scanned = 0;
-
-			while (_inputStateService.DequeueKey() is { } key)
-			{
-				scanned++;
-				if (key.Modifiers.HasFlag(ConsoleModifiers.Control)
-					&& (key.Key == ConsoleKey.Q || key.Key == ConsoleKey.C))
-				{
-					_logService.LogWarning($"Watchdog: emergency exit key found (Ctrl+{key.Key}) after scanning {scanned} keys", "Watchdog");
-					found = true;
-					break;
-				}
-				requeue.Add(key);
-			}
-
-			// Re-enqueue non-emergency keys so they're not lost
-			foreach (var key in requeue)
-				_inputStateService.EnqueueKey(key);
+			bool found = _inputStateService.HasPendingKey(key =>
+				key.Modifiers.HasFlag(ConsoleModifiers.Control) && key.Key is (ConsoleKey.Q or ConsoleKey.C));
+			if (found)
+				_logService.LogWarning("Watchdog: emergency exit key found in the waiting input", "Watchdog");
 
 			return found;
 		}
@@ -2128,62 +2267,55 @@ namespace SharpConsoleUI
 		/// Handles screen resize events by adjusting window positions and sizes.
 		/// </summary>
 		private void HandleScreenResize(object? sender, Size size)
+			=> RunOnUIThread(() => ApplyScreenResize(size), "resize");
+
+		private void ApplyScreenResize(Size size)
 		{
-			lock (_renderLock)
+			// Use the size reported by the resize event rather than re-querying the
+			// driver. The event size is the one the console buffer was just rebuilt
+			// with; re-reading ScreenSize here can return a transient/stale value while
+			// the terminal is still settling after a maximize/restore (e.g. on Windows,
+			// where Console.WindowWidth/Height lag during the animation), which would
+			// size windows inconsistently with the buffer. See issue #31.
+			Helpers.Size desktopSize = new Helpers.Size(
+				size.Width,
+				Math.Max(0, size.Height - Render.GetTopStatusHeight() - Render.GetBottomStatusHeight()));
+
+			_consoleDriver.Clear();
+
+			_renderer.FillDesktopBackground(Theme, size.Width, size.Height);
+
+			var freeWindows = new List<Window>();
+			foreach (var window in Windows.Values)
 			{
-				// Use the size reported by the resize event rather than re-querying the
-				// driver. The event size is the one the console buffer was just rebuilt
-				// with; re-reading ScreenSize here can return a transient/stale value while
-				// the terminal is still settling after a maximize/restore (e.g. on Windows,
-				// where Console.WindowWidth/Height lag during the animation), which would
-				// size windows inconsistently with the buffer. See issue #31.
-				Helpers.Size desktopSize = new Helpers.Size(
-					size.Width,
-					Math.Max(0, size.Height - Render.GetTopStatusHeight() - Render.GetBottomStatusHeight()));
-
-				_consoleDriver.Clear();
-
-				_renderer.FillDesktopBackground(Theme, size.Width, size.Height);
-
-				foreach (var window in Windows.Values)
+				if (window.State == WindowState.Maximized)
 				{
-					if (window.State == WindowState.Maximized)
-					{
-						window.SetSize(desktopSize.Width, desktopSize.Height);
-						window.SetPosition(new Point(0, 0));
-					}
-					else if (window.Placement is Layout.Placement placement)
-					{
-						// Sticky placement: re-resolve against the new usable desktop (like Maximized re-fits).
-						// Plain SetSize/SetPosition is safe here — the manual-clear only fires from
-						// StartDrag/StartResize (user interaction), not from these bound-sets.
-						var r = WindowPlacementService.Resolve(placement);
-						window.SetSize(r.Width, r.Height);
-						window.SetPosition(new Point(r.X, r.Y));
-					}
-					else
-					{
-						if (window.Left + window.Width > desktopSize.Width)
-						{
-							window.Left = Math.Max(0, desktopSize.Width - window.Width);
-						}
-						if (window.Top + window.Height > desktopSize.Height)
-						{
-							window.Top = Math.Max(0, desktopSize.Height - window.Height);
-						}
-					}
-
-					window.Invalidate(Invalidation.Relayout);
+					window.SetSize(desktopSize.Width, desktopSize.Height);
+					window.SetPosition(new Point(0, 0));
+				}
+				else if (window.Placement is Layout.Placement placement)
+				{
+					// Sticky placement: re-resolve against the new usable desktop (like Maximized re-fits).
+					// Plain SetSize/SetPosition is safe here — the manual-clear only fires from
+					// StartDrag/StartResize (user interaction), not from these bound-sets.
+					var r = WindowPlacementService.ResolveDesktopBounds(placement);
+					window.SetSize(r.Width, r.Height);
+					window.SetPosition(new Point(r.X, r.Y));
+				}
+				else
+				{
+					freeWindows.Add(window);
 				}
 
-				Render.InvalidateStatusCache();
+				window.Invalidate(Invalidation.Relayout);
 			}
+			Positioning.KeepInView(freeWindows, desktopSize);
+
+			Render.InvalidateStatusCache();
 
 			// App-facing resize hook: run consumer reflow on the UI thread, then re-invalidate behind it.
 			// Queue order (FIFO on the UI thread) guarantees the re-invalidate runs after the reflow handlers.
 			// Skipped entirely when no app subscribed — apps that don't reflow pay nothing new (pass 1 covered them).
-			// NOTE: these enqueues are intentionally OUTSIDE the lock (_renderLock) block above — consumer reflow
-			// must not run under the render lock.
 			if (WindowResized != null)
 			{
 				EnqueueOnUIThread(() => RaiseWindowResized(size), "resize:reflow");
@@ -2226,7 +2358,6 @@ namespace SharpConsoleUI
 		{
 			if (!_uiActionsPending) return;
 			_uiActionsPending = false;
-			bool anyDrained = false;
 
 			// The drain processes the WHOLE queue in this single main-loop iteration, but the heartbeat
 			// only fires once per iteration (at the loop top). A caller that floods EnqueueOnUIThread
@@ -2240,8 +2371,6 @@ namespace SharpConsoleUI
 
 			while (_uiActionQueue.TryDequeue(out var item))
 			{
-				anyDrained = true;
-
 				// Counted for as long as it runs. TryDequeue takes the action OUT
 				// of the queue before it executes, so between those two moments
 				// the work exists nowhere the system can see: the queue answers
@@ -2273,10 +2402,19 @@ namespace SharpConsoleUI
 				}
 			}
 
-			if (anyDrained)
-			{
-				Render.DesktopNeedsRender = true;
-			}
+			// A drained queue deliberately does NOT set DesktopNeedsRender. An action that
+			// changes something drawable invalidates what it changed - that is the framework's
+			// dirty contract, and SetProperty upholds it for every control property - so
+			// claiming the whole desktop needs repainting on behalf of every action was both
+			// unnecessary and unbounded: an application that posts work every frame (a progress
+			// pump, an await-continuation that re-enqueues) kept the flag true on every tick and
+			// sat at the frame cap forever, compositing frames that wrote nothing. The queue
+			// being non-empty is a reason to look, not a reason to paint.
+			//
+			// Actions that move a window or change desktop geometry still force the full redraw
+			// themselves, through ForceFullRedraw and the window-state paths, and the tick
+			// already shortens its sleep off _uiActionsPending, so queued work is still
+			// serviced promptly without a frame being manufactured for it.
 		}
 
 		/// <summary>
@@ -2322,13 +2460,15 @@ namespace SharpConsoleUI
 			{
 				var (absoluteLeft, absoluteTop) = GeometryHelpers.TranslateToAbsolute(ActiveWindow, new Point(cursorPosition.X, cursorPosition.Y), DesktopUpperLeft.Y);
 
+				int windowScreenTop = ActiveWindow.Top + DesktopUpperLeft.Y;
+
 				// Check if the cursor position is within the console window boundaries
 				// and within the active window's boundaries
 				bool isWithinBounds =
 					absoluteLeft >= 0 && absoluteLeft < _consoleDriver.ScreenSize.Width &&
-					absoluteTop >= 0 && absoluteTop < _consoleDriver.ScreenSize.Height &&
+					absoluteTop >= DesktopUpperLeft.Y && absoluteTop < DesktopUpperLeft.Y + DesktopDimensions.Height &&
 					absoluteLeft >= ActiveWindow.Left && absoluteLeft < ActiveWindow.Left + ActiveWindow.Width &&
-					absoluteTop >= ActiveWindow.Top && absoluteTop < ActiveWindow.Top + ActiveWindow.Height;
+					windowScreenTop <= absoluteTop && absoluteTop < windowScreenTop + ActiveWindow.Height;
 
 
 				if (isWithinBounds)

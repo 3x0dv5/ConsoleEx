@@ -24,9 +24,8 @@ namespace SharpConsoleUI.Core
 		private readonly Stack<Window?> _savedActiveWindows = new();
 		private int _nextZOrder;
 
-		// Portal state is mutated from BOTH the UI/render thread (CreatePortal/RemovePortal via the key
-		// loop; HasPortals/AnyPortalDirty reads from the render loop) AND the driver's mouse thread
-		// (click-outside → DismissAllPortals; HitTest). Without synchronization those unsynchronized
+		// Input and painting both reach portals on the UI thread, but an application may still open or
+		// close one from a thread of its own. Without synchronization those unsynchronized
 		// List/Stack accesses race and can corrupt state — e.g. leaving HasPortals stuck true, after
 		// which every key and click is swallowed by the portal input branch while rendering continues.
 		// This lock serialises all access to _portals/_savedActiveWindows. Callbacks that re-enter the
@@ -96,7 +95,6 @@ namespace SharpConsoleUI.Core
 		/// <returns>The created portal.</returns>
 		public DesktopPortal CreatePortal(DesktopPortalOptions options)
 		{
-			_logService.LogDebug($"Creating desktop portal (DismissOnClick={options.DismissOnClickOutside}, Dim={options.DimBackground})", category: "Portal");
 
 			// Read the active window outside the lock (it re-enters the window system).
 			var activeWindow = _windowSystem.ActiveWindow;
@@ -104,12 +102,14 @@ namespace SharpConsoleUI.Core
 			DesktopPortal portal;
 			lock (_portalLock)
 			{
-				_savedActiveWindows.Push(activeWindow);
 				portal = new DesktopPortal(options, _nextZOrder++, _windowSystem);
+				// Only a portal that takes the keyboard has focus to give back. A toast never took it, so
+				// restoring on its expiry would pull the user back to whichever window it appeared over.
+				if (portal.CapturesInput)
+					_savedActiveWindows.Push(activeWindow);
 				_portals.Add(portal);
 			}
 
-			_logService.LogDebug($"Desktop portal created: {portal.Id}", category: "Portal");
 			return portal;
 		}
 
@@ -127,16 +127,15 @@ namespace SharpConsoleUI.Core
 				if (!_portals.Remove(portal))
 					return;
 
-				if (_savedActiveWindows.Count > 0)
+				if (portal.CapturesInput && _savedActiveWindows.Count > 0)
 				{
 					var savedWindow = _savedActiveWindows.Pop();
-					// Only restore if no more portals remain.
-					if (_portals.Count == 0 && savedWindow != null)
+					// Only restore once nothing else holds the keyboard.
+					if (!_portals.Exists(p => p.CapturesInput) && savedWindow != null)
 						windowToActivate = savedWindow;
 				}
 			}
 
-			_logService.LogDebug($"Removing desktop portal: {portal.Id}", category: "Portal");
 
 			portal.OnDismiss?.Invoke();
 			portal.Content.Container = null;
@@ -169,7 +168,6 @@ namespace SharpConsoleUI.Core
 				_portals.Clear();
 			}
 
-			_logService.LogDebug($"Dismissing all desktop portals ({portalsCopy.Count})", category: "Portal");
 
 			foreach (var portal in portalsCopy)
 			{
@@ -185,6 +183,19 @@ namespace SharpConsoleUI.Core
 		}
 
 		#endregion
+
+		/// <summary>
+		/// Closes what a click outside should close, leaving passive overlays (toasts) to expire on
+		/// their own.
+		/// </summary>
+		internal void DismissForOutsideClick()
+		{
+			foreach (var portal in Portals.Reverse())
+			{
+				if (portal.CapturesInput || portal.DismissOnClickOutside)
+					RemovePortal(portal);
+			}
+		}
 
 		#region Dirty Tracking
 
@@ -216,7 +227,7 @@ namespace SharpConsoleUI.Core
 		/// <returns>The topmost portal containing the point, or null.</returns>
 		public DesktopPortal? HitTest(Point point)
 		{
-			// Snapshot under the lock (this runs on the mouse thread while the UI thread may mutate).
+			// Snapshot under the lock: the application may open or close a portal from another thread.
 			DesktopPortal[] snapshot;
 			lock (_portalLock)
 			{
