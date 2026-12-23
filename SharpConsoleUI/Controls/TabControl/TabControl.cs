@@ -86,7 +86,7 @@ namespace SharpConsoleUI.Controls
 		public TabHeaderStyle HeaderStyle
 		{
 			get => _headerStyle;
-			set { _headerStyle = value; OnPropertyChanged(); Invalidate(Invalidation.Relayout); }
+			set { if (_headerStyle == value) return; _headerStyle = value; OnPropertyChanged(); Invalidate(Invalidation.Relayout); }
 		}
 
 		/// <summary>
@@ -97,7 +97,7 @@ namespace SharpConsoleUI.Controls
 		public bool SelectOnRightClick
 		{
 			get => _selectOnRightClick;
-			set { _selectOnRightClick = value; OnPropertyChanged(); }
+			set { if (_selectOnRightClick == value) return; _selectOnRightClick = value; OnPropertyChanged(); }
 		}
 
 		// Per-state tab header colors. All null by default → resolve through theme.
@@ -114,56 +114,69 @@ namespace SharpConsoleUI.Controls
 		public Color? ActiveFocusedForegroundColor
 		{
 			get => _activeFocusedForeground;
-			set { _activeFocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_activeFocusedForeground == value) return; _activeFocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Active tab background when the tab strip has keyboard focus. Null = theme default.</summary>
 		public Color? ActiveFocusedBackgroundColor
 		{
 			get => _activeFocusedBackground;
-			set { _activeFocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_activeFocusedBackground == value) return; _activeFocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Active tab foreground when the tab strip does not have focus. Null = theme default.</summary>
 		public Color? ActiveUnfocusedForegroundColor
 		{
 			get => _activeUnfocusedForeground;
-			set { _activeUnfocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_activeUnfocusedForeground == value) return; _activeUnfocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Active tab background when the tab strip does not have focus. Null = theme default.</summary>
 		public Color? ActiveUnfocusedBackgroundColor
 		{
 			get => _activeUnfocusedBackground;
-			set { _activeUnfocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_activeUnfocusedBackground == value) return; _activeUnfocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Inactive tab foreground when the tab strip has keyboard focus. Null = theme default.</summary>
 		public Color? InactiveFocusedForegroundColor
 		{
 			get => _inactiveFocusedForeground;
-			set { _inactiveFocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_inactiveFocusedForeground == value) return; _inactiveFocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Inactive tab background when the tab strip has keyboard focus. Null = theme default.</summary>
 		public Color? InactiveFocusedBackgroundColor
 		{
 			get => _inactiveFocusedBackground;
-			set { _inactiveFocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_inactiveFocusedBackground == value) return; _inactiveFocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Inactive tab foreground when the tab strip does not have focus. Null = theme default.</summary>
 		public Color? InactiveUnfocusedForegroundColor
 		{
 			get => _inactiveUnfocusedForeground;
-			set { _inactiveUnfocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_inactiveUnfocusedForeground == value) return; _inactiveUnfocusedForeground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <summary>Inactive tab background when the tab strip does not have focus. Null = theme default.</summary>
 		public Color? InactiveUnfocusedBackgroundColor
 		{
 			get => _inactiveUnfocusedBackground;
-			set { _inactiveUnfocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_inactiveUnfocusedBackground == value) return; _inactiveUnfocusedBackground = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+		}
+
+		private Color? _separatorColor;
+
+		/// <summary>
+		/// Colour of the strip's own marks on the header row: the <c>│</c> between tabs, the <c>─</c>
+		/// filling the row after the last tab (<see cref="TabHeaderStyle.Classic"/>) and the scroll
+		/// indicators. Null = <see cref="Color.Grey"/>, the colour these were always drawn in.
+		/// </summary>
+		public Color? SeparatorColor
+		{
+			get => _separatorColor;
+			set { if (_separatorColor == value) return; _separatorColor = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		private bool _showTabHeader = true;
@@ -559,14 +572,14 @@ namespace SharpConsoleUI.Controls
 		public Color BackgroundColor
 		{
 			get => Helpers.ColorResolver.ResolveBackground(_backgroundColor, Container);
-			set { _backgroundColor = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_backgroundColor == value) return; _backgroundColor = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <inheritdoc/>
 		public Color ForegroundColor
 		{
 			get => Helpers.ColorResolver.ResolveForeground(_foregroundColor, Container);
-			set { _foregroundColor = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
+			set { if (_foregroundColor == value) return; _foregroundColor = value; OnPropertyChanged(); Invalidate(Invalidation.Repaint); }
 		}
 
 		/// <inheritdoc/>
@@ -579,10 +592,25 @@ namespace SharpConsoleUI.Controls
 		}
 
 		/// <inheritdoc/>
+		/// <remarks>
+		/// The rows a tab's CONTENT actually gets: what this control was given, less the header.
+		///
+		/// The old version passed the child straight up to the parent container, which asks about
+		/// a control the parent has never heard of - the parent's child is this TabControl. A grid
+		/// would miss the lookup and answer with its own height, so a scrolling control inside a
+		/// tab believed it had the whole grid and never scrolled. Ask about THIS control instead,
+		/// and take the header off the answer.
+		/// </remarks>
 		public int? GetVisibleHeightForControl(IWindowControl control)
 		{
-			// Delegate to parent container
-			return Container?.GetVisibleHeightForControl(control);
+			int? outer = ActualHeight > 0
+				? ActualHeight
+				: Container?.GetVisibleHeightForControl(this);
+
+			if (outer is not int height || height <= 0)
+				return null;
+
+			return Math.Max(0, height - TabHeaderHeight);
 		}
 
 		#endregion

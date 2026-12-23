@@ -566,8 +566,59 @@ public class GridSplitterTests
 
 	// ---- FIX #2: a '┼' junction is drawn where a column splitter crosses a row splitter ----
 
+	/// <summary>
+	/// Where a row-spanning cell blocks the row splitter on one side, the crossing draws the
+	/// one-sided tee rather than a cross or a bottom tee.
+	/// </summary>
+	/// <remarks>
+	/// Reported from LazyDotIDE with the explorer at full height: the explorer spans the row
+	/// boundary, so the horizontal runs only to the RIGHT of the column splitter while the
+	/// vertical carries on above and below. A '╩' there cut the vertical; a '╬' put a stub into
+	/// the blocked side. The answer is '╠' - vertical, joined from the right.
+	/// </remarks>
 	[Fact]
-	public void CrossingColumnAndRowSplitters_DrawJunctionGlyph()
+	public void CrossingBesideARowSpanningCell_DrawsAOneSidedTee()
+	{
+		var grid = new GridControl { Width = 30, Height = 14 };
+		grid.ColumnDefinitions.Add(GridLength.Cells(8));
+		grid.ColumnDefinitions.Add(GridLength.Cells(8));
+		grid.RowDefinitions.Add(GridLength.Cells(3));
+		grid.RowDefinitions.Add(GridLength.Cells(3));
+		grid.ColumnGap = 1;
+		grid.RowGap = 1;
+
+		// Column 0 spans BOTH rows, so the row splitter is blocked on its left.
+		grid.Place(new MarkupControl(new List<string> { "A" }), 0, 0, rowSpan: 2);
+		grid.Place(new MarkupControl(new List<string> { "B" }), 0, 1);
+		grid.Place(new MarkupControl(new List<string> { "D" }), 1, 1);
+		grid.AddColumnSplitterAfter(0);
+		grid.AddRowSplitterAfter(0);
+
+		var system = TestWindowSystemBuilder.CreateTestSystem(36, 18);
+		var window = new Window(system) { Left = 0, Top = 0, Width = 36, Height = 18 };
+		window.AddControl(grid);
+		system.AddWindow(window);
+		system.Render.UpdateDisplay();
+		system.Render.UpdateDisplay();
+
+		var text = ContainerTestHelpers.StripAnsiCodes(window.RenderAndGetVisibleContent());
+
+		// Vertical, joined from the right: the vertical is unbroken and nothing points left.
+		Assert.Contains("╠", text);
+		Assert.DoesNotContain("╬", text);
+		Assert.DoesNotContain("╩", text);
+	}
+
+	/// <summary>
+	/// A crossing where all four arms carry a line draws a full cross.
+	/// </summary>
+	/// <remarks>
+	/// The glyph follows the arms: this grid has no spanning cells, so the column splitter runs
+	/// above AND below the row splitter and the horizontal runs both ways, which is a cross. A
+	/// fixed tee was painted here for a while and cut the vertical that carried on below it.
+	/// </remarks>
+	[Fact]
+	public void CrossingWithAllFourArms_DrawsACross()
 	{
 		var grid = new GridControl { Width = 24, Height = 10 };
 		grid.ColumnDefinitions.Add(GridLength.Cells(8));
@@ -591,7 +642,67 @@ public class GridSplitterTests
 		system.Render.UpdateDisplay();
 
 		var text = ContainerTestHelpers.StripAnsiCodes(window.RenderAndGetVisibleContent());
+
 		Assert.Contains("╬", text);
+		Assert.Contains("═", text);
+		Assert.Contains("║", text);
+	}
+
+	/// <summary>
+	/// A COLUMN splitter must stop at a row boundary that has no row splitter, instead of
+	/// painting its glyph straight through the gap.
+	/// </summary>
+	/// <remarks>
+	/// The vertical run used to cover every row AND every inter-row gap unconditionally, with the
+	/// junction drawn afterwards only where a declared row splitter crossed. With a row gap but no
+	/// row splitter there is nothing to cross, so the line ran on unbroken and visually joined two
+	/// regions the grid does not connect. Reported from LazyDotIDE, where hiding the bottom panel
+	/// removes its row splitter and left the column splitter running past the boundary.
+	/// </remarks>
+	[Fact]
+	public void ColumnSplitter_StopsAtARowBoundaryThatHasNoRowSplitter()
+	{
+		var grid = new GridControl { Width = 24, Height = 10 };
+		grid.ColumnDefinitions.Add(GridLength.Cells(8));
+		grid.ColumnDefinitions.Add(GridLength.Cells(8));
+		grid.RowDefinitions.Add(GridLength.Cells(2));
+		grid.RowDefinitions.Add(GridLength.Cells(2));
+		grid.ColumnGap = 1;
+		grid.RowGap = 1;
+		grid.Place(new MarkupControl(new List<string> { "A" }), 0, 0);
+		grid.Place(new MarkupControl(new List<string> { "B" }), 0, 1);
+		grid.Place(new MarkupControl(new List<string> { "C" }), 1, 0);
+		grid.Place(new MarkupControl(new List<string> { "D" }), 1, 1);
+		grid.AddColumnSplitterAfter(0);   // no row splitter on purpose
+
+		var system = TestWindowSystemBuilder.CreateTestSystem(30, 14);
+		var window = new Window(system) { Left = 0, Top = 0, Width = 30, Height = 14 };
+		window.AddControl(grid);
+		system.AddWindow(window);
+		system.Render.UpdateDisplay();
+		system.Render.UpdateDisplay();
+
+		var lines = ContainerTestHelpers.StripAnsiCodes(
+			window.RenderAndGetVisibleContent()).Split('\n');
+
+		// Rows are 2 cells each with a 1-cell gap between them, so the gap row is the third
+		// line of the grid's own run. Find the vertical run, then assert the gap line in the
+		// middle of it carries no column glyph.
+		var verticalRows = new List<int>();
+		for (int i = 0; i < lines.Length; i++)
+			if (lines[i].Contains('║')) verticalRows.Add(i);
+
+		Assert.NotEmpty(verticalRows);
+
+		// The run must be split in two by the gap, not continuous: there is at least one line
+		// between the first and last vertical row that carries no glyph.
+		int first = verticalRows[0], last = verticalRows[^1];
+		bool hasBreak = false;
+		for (int i = first; i <= last; i++)
+			if (!lines[i].Contains('║')) { hasBreak = true; break; }
+
+		Assert.True(hasBreak,
+			"the column splitter painted straight through the row gap; it must stop at the boundary");
 	}
 
 	// ---- FIX #1: a splitter is a real Tab stop and loses focus when a cell takes focus ----

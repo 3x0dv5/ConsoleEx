@@ -558,6 +558,9 @@ namespace SharpConsoleUI.Configuration
 		/// </summary>
 		public const int CalendarGridColumns = 7;
 
+		/// <summary>Columns a day name takes above the calendar grid, the same as a day number.</summary>
+		public const int CalendarDayNameColumns = 2;
+
 		/// <summary>
 		/// Width of each day column in the calendar grid (3 chars: space + 2 digits).
 		/// </summary>
@@ -1126,8 +1129,30 @@ namespace SharpConsoleUI.Configuration
 		/// Double-line distinguishes the draggable splitter from single-line cell borders.</summary>
 		public const char GridRowSplitterGlyph = '═';
 
-		/// <summary>Junction glyph drawn where a GridControl COLUMN splitter crosses a ROW splitter (double-line cross, U+256C). Reliably 1-cell wide.</summary>
+		/// <summary>
+		/// Double-line cross, U+256C. Reliably 1-cell wide.
+		/// </summary>
+		/// <remarks>
+		/// No longer painted at a splitter crossing: its vertical strokes run the full cell height while
+		/// '═' sits high in its own cell, so the junction hung below the horizontal line and the vertical
+		/// appeared to continue through a boundary it stops at. Crossings now take
+		/// <see cref="GridRowSplitterGlyph"/>. Kept because it is public API.
+		/// </remarks>
 		public const char GridSplitterCrossGlyph = '╬';
+
+		/// <summary>
+		/// Glyph where a GridControl COLUMN splitter meets a ROW splitter from above and stops there
+		/// (double up-and-horizontal T, U+2569). Reliably 1-cell wide.
+		/// </summary>
+		/// <remarks>
+		/// A T, not a cross, because that is what the layout does: the vertical boundary ends at the
+		/// horizontal one. '╬' was painted here until it proved to carry its lower stroke below the
+		/// line in real fonts, so the vertical appeared to run on through a boundary it stops at.
+		/// Matches the double-line weight of <see cref="GridColumnSplitterGlyph"/> and
+		/// <see cref="GridRowSplitterGlyph"/>; U+2568 is the up-double/horizontal-single variant if a
+		/// single-line row glyph is ever adopted.
+		/// </remarks>
+		public const char GridSplitterTeeGlyph = '╩';
 
 		/// <summary>Cells a GridControl splitter nudges per arrow key (mirrors SplitterControl).</summary>
 		public const int GridSplitterKeyboardStep = 1;
@@ -1177,6 +1202,9 @@ namespace SharpConsoleUI.Configuration
 		/// only applies in genuinely unbounded contexts.
 		/// </summary>
 		public const int ScrollablePanelDefaultUnboundedHeight = 10;
+
+		/// <summary>The track length a scrollbar asks for when nothing limits it and it has no length of its own.</summary>
+		public const int ScrollbarDefaultUnboundedLength = 10;
 
 		#endregion
 
@@ -1332,6 +1360,29 @@ namespace SharpConsoleUI.Configuration
 
 		/// <summary>Fewest rows a TableControl samples when sizing an auto-width column from its content (default: 50).</summary>
 		public const int TableColumnWidthSampleRows = 50;
+
+		/// <summary>
+		/// Ends the last line of a wrapping table cell whose content did not fit in the column's
+		/// MaxLines (default: U+2026 HORIZONTAL ELLIPSIS).
+		/// </summary>
+		/// <remarks>
+		/// Deliberately a narrow glyph. The three-dot ellipsis is width 1 in every terminal, while
+		/// many of the obvious alternatives are East Asian Ambiguous Width: the library would
+		/// measure them as 1 and a terminal would draw them as 2, shifting every column to the
+		/// right of it by one cell on exactly the rows that were truncated.
+		/// </remarks>
+		public const char TableWrapEllipsis = '…';
+
+		/// <summary>
+		/// Most lines one wrapping TableControl row may occupy, whatever its content or MaxLines
+		/// (default: 64).
+		/// </summary>
+		/// <remarks>
+		/// A backstop, not a feature. A cell can hold a whole file, and a column one cell wide
+		/// would wrap it to as many lines as it has characters; without a ceiling a single row
+		/// could ask for a height larger than any terminal and stall the paint measuring it.
+		/// </remarks>
+		public const int TableMaxWrapLines = 64;
 
 		/// <summary>
 		/// Most rows one insert into a sorted or filtered TableControl may add for the display rows to be

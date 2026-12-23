@@ -122,6 +122,15 @@ namespace SharpConsoleUI.Drivers
 		public bool SuppressConsoleOutput { get; set; }
 
 		/// <summary>
+		/// When true, each frame is written inside a synchronized update (<c>ESC [ ? 2026 h</c> …
+		/// <c>ESC [ ? 2026 l</c>), so a terminal that supports it shows the frame whole.
+		/// </summary>
+		public bool SynchronizedOutput { get; set; }
+
+		private const string SynchronizedUpdateBegin = "\x1b[?2026h";
+		private const string SynchronizedUpdateEnd = "\x1b[?2026l";
+
+		/// <summary>
 		/// Initializes a new instance of the <see cref="ConsoleBuffer"/> class with the specified dimensions.
 		/// </summary>
 		/// <param name="width">The width of the buffer in characters.</param>
@@ -743,6 +752,11 @@ namespace SharpConsoleUI.Drivers
 
 				if (_screenBuilder.Length > 0)
 				{
+					if (SynchronizedOutput)
+					{
+						_screenBuilder.Insert(0, SynchronizedUpdateBegin);
+						_screenBuilder.Append(SynchronizedUpdateEnd);
+					}
 					WriteOutput(_screenBuilder);
 				}
 
@@ -948,6 +962,31 @@ namespace SharpConsoleUI.Drivers
 			=> x >= 0 && x < _width && y >= 0 && y < _height;
 
 		/// <summary>
+		/// Switches the terminal to a cell's style, if it is not already in it. A cleared cell has no
+		/// style of its own, which has to be said: saying nothing leaves the previous cell's in force.
+		/// </summary>
+		private static void AppendStyle(StringBuilder builder, string ansi, ref string lastOutputAnsi)
+		{
+			if (ansi == lastOutputAnsi)
+				return;
+
+			builder.Append(ansi.Length == 0 ? ResetSequence : ansi);
+			lastOutputAnsi = ansi;
+		}
+
+		/// <summary>
+		/// Blanks the second column of the wide character about to be drawn at <paramref name="x"/>, and
+		/// puts the cursor back. The terminal steps over that column, and some leave what was in it.
+		/// </summary>
+		private static void AppendSecondColumnClear(StringBuilder builder, int x, int y, string ansi, ref string lastOutputAnsi)
+		{
+			builder.Append(CursorPosition(x + 1, y));
+			AppendStyle(builder, ansi, ref lastOutputAnsi);
+			builder.Append(' ');
+			builder.Append(CursorPosition(x, y));
+		}
+
+		/// <summary>
 		/// Appends a specific region of a line to the builder (cell-level tracking).
 		/// Only outputs cells from startX to endX (inclusive).
 		/// </summary>
@@ -976,8 +1015,7 @@ namespace SharpConsoleUI.Drivers
 				// auto-advances past the continuation cell at x+1. But if the terminal was
 				// previously showing a different character at x+1 (e.g., a border │), some
 				// terminals don't reliably clear it — the old content persists as a ghost.
-				// Fix: emit a space at x+1 first to explicitly clear the old content, then
-				// reposition cursor back to x before emitting the wide char.
+				// Fix: clear x+1 explicitly before emitting the wide char.
 				bool isWideChar = x + 1 < _width && _backBuffer[x + 1, y].IsWideContinuation;
 				if (isWideChar)
 				{
@@ -987,25 +1025,14 @@ namespace SharpConsoleUI.Drivers
 					bool terminalHadDifferentContent = !nextFront.Equals(_backBuffer[x + 1, y]);
 
 					if (terminalHadDifferentContent)
-					{
-						// Emit space at x+1 to clear old terminal content
-						builder.Append(backCell.AnsiEscape);
-						lastOutputAnsi = backCell.AnsiEscape;
-						builder.Append(' ');
-						// Reposition cursor back to x
-						builder.Append(CursorPosition(x, y));
-					}
+						AppendSecondColumnClear(builder, x, y, backCell.AnsiEscape, ref lastOutputAnsi);
 
 					// Sync the continuation cell's front buffer now
 					nextFront.CopyFrom(_backBuffer[x + 1, y]);
 				}
 
 				// Output ANSI only if it changed
-				if (backCell.AnsiEscape != lastOutputAnsi)
-				{
-					builder.Append(backCell.AnsiEscape);
-					lastOutputAnsi = backCell.AnsiEscape;
-				}
+				AppendStyle(builder, backCell.AnsiEscape, ref lastOutputAnsi);
 
 				// Output character
 				builder.AppendRune(backCell.Character);
@@ -1082,39 +1109,13 @@ namespace SharpConsoleUI.Drivers
 					{
 						ref var nextFront = ref _frontBuffer[x + 1, y];
 						if (!nextFront.Equals(_backBuffer[x + 1, y]))
-						{
-							// Emit ANSI + space at x+1 to clear old terminal content
-							if (backCell.AnsiEscape != lastOutputAnsi)
-							{
-								builder.Append(backCell.AnsiEscape);
-								lastOutputAnsi = backCell.AnsiEscape;
-							}
-							builder.Append(' ');
-							// Reposition cursor back to x
-							builder.Append(CursorPosition(x, y));
-						}
+							AppendSecondColumnClear(builder, x, y, backCell.AnsiEscape, ref lastOutputAnsi);
 						// Sync continuation front buffer
 						nextFront.CopyFrom(_backBuffer[x + 1, y]);
 					}
 
 					// Only output ANSI if it's different from the last one we output
-					if (backCell.AnsiEscape != lastOutputAnsi)
-					{
-						if (!string.IsNullOrEmpty(backCell.AnsiEscape))
-						{
-							// Skip malformed ANSI sequences but always continue to output character
-							if (backCell.AnsiEscape.StartsWith("\x1b[") && char.IsLetter(backCell.AnsiEscape[^1]))
-							{
-								builder.Append(backCell.AnsiEscape);
-								lastOutputAnsi = backCell.AnsiEscape;
-							}
-						}
-						else
-						{
-							// Empty ANSI is valid, update tracking
-							lastOutputAnsi = backCell.AnsiEscape;
-						}
-					}
+					AppendStyle(builder, backCell.AnsiEscape, ref lastOutputAnsi);
 
 					// Always output character
 					builder.AppendRune(backCell.Character);

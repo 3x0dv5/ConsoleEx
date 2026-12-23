@@ -31,11 +31,6 @@ namespace SharpConsoleUI.Controls
 				: _viewportHeight;
 			int contentHeight = effectiveViewport;
 
-			// Account for vertical scrollbar and gutter taking columns from content area
-			bool needsVerticalScrollbar = _verticalScrollbarVisibility == ScrollbarVisibility.Always ||
-				(_verticalScrollbarVisibility == ScrollbarVisibility.Auto &&
-				 GetTotalWrappedLineCount() > effectiveViewport);
-			int scrollbarWidth = needsVerticalScrollbar ? 1 : 0;
 			int gutterWidth = GetGutterWidth();
 			// Authoritative gutter-width tracking: if a gutter renderer's GetWidth changed since the last
 			// measure (e.g. git markers appeared/disappeared), the text content width shifts, so drop the
@@ -47,6 +42,14 @@ namespace SharpConsoleUI.Controls
 				_lastKnownGutterWidth = gutterWidth;
 				InvalidateWrappedLinesCache();
 			}
+
+			// Account for vertical scrollbar and gutter taking columns from content area. The rows are
+			// counted at the width this measure is for, not the width of the last paint: after a resize
+			// the last paint's width is the old one, and the scrollbar would be decided a frame late.
+			bool needsVerticalScrollbar = _verticalScrollbarVisibility == ScrollbarVisibility.Always ||
+				(_verticalScrollbarVisibility == ScrollbarVisibility.Auto &&
+				 GetWrappedLineCount(baseWidth - gutterWidth) > effectiveViewport);
+			int scrollbarWidth = needsVerticalScrollbar ? 1 : 0;
 			int contentWidth = baseWidth - scrollbarWidth - gutterWidth;
 
 			// Account for horizontal scrollbar if needed (using content width after scrollbar and gutter)
@@ -61,7 +64,7 @@ namespace SharpConsoleUI.Controls
 				// Horizontal scrollbar reduces viewport by 1, which may trigger vertical scrollbar
 				if (!needsVerticalScrollbar &&
 					_verticalScrollbarVisibility == ScrollbarVisibility.Auto &&
-					GetTotalWrappedLineCount() > effectiveViewport - 1)
+					GetWrappedLineCount(contentWidth) > effectiveViewport - 1)
 				{
 					needsVerticalScrollbar = true;
 					scrollbarWidth = 1;
@@ -125,9 +128,10 @@ namespace SharpConsoleUI.Controls
 			// Determine if scrollbars will be shown
 			int gutterWidth = GetGutterWidth();
 
+			// Counted at this paint's width: _effectiveWidth still holds the previous paint's.
 			bool needsVerticalScrollbar = _verticalScrollbarVisibility == ScrollbarVisibility.Always ||
 				(_verticalScrollbarVisibility == ScrollbarVisibility.Auto &&
-				 GetTotalWrappedLineCount() > effectiveViewport);
+				 GetWrappedLineCount(targetWidth - gutterWidth) > effectiveViewport);
 
 			int scrollbarWidth = needsVerticalScrollbar ? 1 : 0;
 			int effectiveWidth = targetWidth - scrollbarWidth - gutterWidth;
@@ -144,7 +148,7 @@ namespace SharpConsoleUI.Controls
 
 				if (!needsVerticalScrollbar &&
 					_verticalScrollbarVisibility == ScrollbarVisibility.Auto &&
-					GetTotalWrappedLineCount() > effectiveViewport)
+					GetWrappedLineCount(effectiveWidth) > effectiveViewport)
 				{
 					needsVerticalScrollbar = true;
 					scrollbarWidth = 1;
@@ -166,6 +170,14 @@ namespace SharpConsoleUI.Controls
 			int wrappedLineWithCursor = (_wrapMode != WrapMode.NoWrap)
 				? FindWrappedLineForCursor(wrappedLines)
 				: _cursorY;
+
+			// A viewport that grew (a taller ViewportHeight, a Fill editor given more rows) leaves the
+			// offset where the smaller one needed it, with blank rows under the last line and rows above
+			// it hidden. No other path scrolls back, so the offset is held to the last full page here,
+			// before the caret is followed. Every other writer of the offset already clamps to this.
+			int maxVerticalOffset = Math.Max(0, wrappedLines.Count - effectiveViewport);
+			if (_verticalScrollOffset > maxVerticalOffset)
+				_verticalScrollOffset = maxVerticalOffset;
 
 			if (wrappedLineWithCursor >= 0 && !_skipUpdateScrollPositionsInRender && !_scrollbarInteracted)
 			{
@@ -196,7 +208,7 @@ namespace SharpConsoleUI.Controls
 				// Reserve arrow positions so thumb never overlaps them
 				int arrowSlots = effectiveViewport >= 3 ? 2 : 0;
 				int thumbTrackHeight = effectiveViewport - arrowSlots;
-				vThumbHeight = Math.Clamp((int)(thumbTrackHeight * ((double)effectiveViewport / Math.Max(1, totalWrappedLineCount))), 1, thumbTrackHeight);
+				vThumbHeight = Math.Clamp((int)(thumbTrackHeight * ((double)effectiveViewport / Math.Max(1, totalWrappedLineCount))), 1, Math.Max(1, thumbTrackHeight));
 				vThumbPos = arrowSlots > 0 ? 1 : 0; // start after top arrow
 				if (totalWrappedLineCount > effectiveViewport)
 				{
@@ -327,14 +339,7 @@ namespace SharpConsoleUI.Controls
 							// Rendering it there would shift content right by one column, so we advance
 							// past the straddled wide char to keep columns aligned. The half-clipped wide
 							// char is simply dropped; the first visible column is the next char's start.
-							int hStartChar = UnicodeWidth.ColumnToCharOffset(line, _horizontalScrollOffset);
-							int startCol = UnicodeWidth.CharOffsetToColumn(line, hStartChar);
-							if (startCol < _horizontalScrollOffset && hStartChar < line.Length)
-							{
-								// Straddled wide char: skip it so the slice starts on a column boundary.
-								var (nextChar, _) = UnicodeWidth.TakeColumns(line, hStartChar, 1);
-								hStartChar = nextChar;
-							}
+							int hStartChar = FirstVisibleChar(line);
 
 							hSliceChar = hStartChar;
 							if (hStartChar < line.Length)
@@ -426,11 +431,17 @@ namespace SharpConsoleUI.Controls
 									{
 										// Regular combining mark — attach to previous cell
 										int prevCellX = contentStartX + col - 1;
+										// The mark belongs to the character, not to the second column of a wide one.
+										if (prevCellX > contentStartX && prevCellX < clipRect.Right
+											&& buffer.GetCell(prevCellX, paintY).IsWideContinuation)
+											prevCellX--;
 										if (prevCellX >= clipRect.X && prevCellX < clipRect.Right)
 										{
 											var prev = buffer.GetCell(prevCellX, paintY);
 											prev.AppendCombiner(rune);
 											buffer.SetCell(prevCellX, paintY, prev);
+											if (UnicodeWidth.IsWideRune(prev.Character) && prevCellX + 1 < clipRect.Right)
+												buffer.SetCell(prevCellX + 1, paintY, new Cell(' ', prev.Foreground, prev.Background) { IsWideContinuation = true });
 										}
 									}
 									// Don't advance col for zero-width chars (except VS16 widening above)
@@ -462,6 +473,9 @@ namespace SharpConsoleUI.Controls
 							// Color priority: Selection > Search Match > Syntax > Visible whitespace > Default
 							Color charFg;
 							Color charBg;
+							var charDecorations = TextDecoration.None;
+							if (_syntaxHighlighter != null && isContentChar)
+								charDecorations = GetSyntaxToken(wl.SourceLineIndex, actualCharPos)?.Decorations ?? TextDecoration.None;
 							if (isSelected)
 							{
 								charFg = selFgColor;
@@ -487,7 +501,10 @@ namespace SharpConsoleUI.Controls
 									}
 									else if (_syntaxHighlighter != null)
 									{
-										charFg = GetSyntaxColor(wl.SourceLineIndex, actualCharPos, fgColor);
+										var token = GetSyntaxToken(wl.SourceLineIndex, actualCharPos);
+										charFg = token?.ForegroundColor ?? fgColor;
+										if (token?.BackgroundColor is { } tokenBg)
+											charBg = tokenBg;
 									}
 									else
 									{
@@ -502,9 +519,9 @@ namespace SharpConsoleUI.Controls
 							{
 								// Wide character — write base cell + continuation cell
 								if (cellX2 >= clipRect.X && cellX2 < clipRect.Right)
-									buffer.SetCell(cellX2, paintY, new Cell(rune, charFg, charBg));
+									buffer.SetCell(cellX2, paintY, new Cell(rune, charFg, charBg, charDecorations));
 								if (cellX2 + 1 >= clipRect.X && cellX2 + 1 < clipRect.Right)
-									buffer.SetCell(cellX2 + 1, paintY, new Cell(' ', charFg, charBg) { IsWideContinuation = true });
+									buffer.SetCell(cellX2 + 1, paintY, new Cell(' ', charFg, charBg, charDecorations) { IsWideContinuation = true });
 								col += 2;
 							}
 							else if (runeDisplayWidth == 2)
@@ -518,7 +535,12 @@ namespace SharpConsoleUI.Controls
 							{
 								// Narrow character (BMP or non-BMP single-width)
 								if (cellX2 >= clipRect.X && cellX2 < clipRect.Right)
-									buffer.SetNarrowCell(cellX2, paintY, rune, charFg, charBg);
+								{
+									if (charDecorations == TextDecoration.None)
+										buffer.SetNarrowCell(cellX2, paintY, rune, charFg, charBg);
+									else
+										buffer.SetCell(cellX2, paintY, new Cell(rune, charFg, charBg, charDecorations));
+								}
 								col++;
 							}
 
@@ -666,7 +688,7 @@ namespace SharpConsoleUI.Controls
 					// Reserve arrow positions so thumb never overlaps them
 					int hArrowSlots = effectiveWidth >= 3 ? 2 : 0;
 					int hThumbTrackWidth = effectiveWidth - hArrowSlots;
-					int thumbWidth = Math.Clamp((hThumbTrackWidth * hThumbTrackWidth) / Math.Max(1, maxLineLength), 1, hThumbTrackWidth);
+					int thumbWidth = Math.Clamp((hThumbTrackWidth * hThumbTrackWidth) / Math.Max(1, maxLineLength), 1, Math.Max(1, hThumbTrackWidth));
 					int thumbPos = hArrowSlots > 0 ? 1 : 0;
 					if (maxLineLength > effectiveWidth)
 					{
@@ -775,7 +797,7 @@ namespace SharpConsoleUI.Controls
 			// Reserve arrow positions so thumb never overlaps them
 			int arrowSlots = effectiveViewport >= 3 ? 2 : 0;
 			int thumbTrackHeight = effectiveViewport - arrowSlots;
-			int thumbHeight = Math.Clamp((int)(thumbTrackHeight * ((double)effectiveViewport / Math.Max(1, totalLines))), 1, thumbTrackHeight);
+			int thumbHeight = Math.Clamp((int)(thumbTrackHeight * ((double)effectiveViewport / Math.Max(1, totalLines))), 1, Math.Max(1, thumbTrackHeight));
 			int thumbY = arrowSlots > 0 ? 1 : 0;
 			if (totalLines > effectiveViewport)
 			{
@@ -795,7 +817,7 @@ namespace SharpConsoleUI.Controls
 			// Reserve arrow positions so thumb never overlaps them
 			int arrowSlots = _effectiveWidth >= 3 ? 2 : 0;
 			int thumbTrackWidth = _effectiveWidth - arrowSlots;
-			int thumbWidth = Math.Clamp((thumbTrackWidth * thumbTrackWidth) / Math.Max(1, maxLineLength), 1, thumbTrackWidth);
+			int thumbWidth = Math.Clamp((thumbTrackWidth * thumbTrackWidth) / Math.Max(1, maxLineLength), 1, Math.Max(1, thumbTrackWidth));
 			int thumbX = arrowSlots > 0 ? 1 : 0;
 			if (maxLineLength > _effectiveWidth)
 			{
@@ -805,14 +827,14 @@ namespace SharpConsoleUI.Controls
 			return (_effectiveWidth, thumbX, thumbWidth);
 		}
 
-		private Color GetSyntaxColor(int lineIndex, int charIndex, Color defaultColor)
+		private SyntaxToken? GetSyntaxToken(int lineIndex, int charIndex)
 		{
-			if (_syntaxHighlighter == null) return defaultColor;
+			if (_syntaxHighlighter == null) return null;
 			var tokens = GetOrComputeTokens(lineIndex);
 			foreach (var token in tokens)
 				if (charIndex >= token.StartIndex && charIndex < token.StartIndex + token.Length)
-					return token.ForegroundColor;
-			return defaultColor;
+					return token;
+			return null;
 		}
 
 		private IReadOnlyList<SyntaxToken> GetOrComputeTokens(int lineIndex)

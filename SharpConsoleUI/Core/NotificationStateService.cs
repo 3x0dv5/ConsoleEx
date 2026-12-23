@@ -179,7 +179,6 @@ namespace SharpConsoleUI.Core
 				var id = GenerateNotificationId();
 				var previousState = _currentState;
 
-				_logService?.LogDebug($"Showing notification: {title} (ID: {id}, Severity: {severity.Name})", "Notification");
 
 				// Create the notification window
 				var notificationWindow = CreateNotificationWindow(id, title, message, severity, blockUi, parentWindow);
@@ -269,7 +268,6 @@ namespace SharpConsoleUI.Core
 				if (_activeNotifications.Count == 0)
 					return;
 
-				_logService?.LogDebug($"Dismissing all notifications ({_activeNotifications.Count} active)", "Notification");
 
 				var notificationsToDismiss = _activeNotifications.ToList();
 
@@ -306,6 +304,24 @@ namespace SharpConsoleUI.Core
 			return $"notification_{++_notificationCounter}_{DateTime.Now.Ticks}";
 		}
 
+		/// <summary>The window size for a message: its longest line, wrapped and capped to the desktop.</summary>
+		private (int Width, int Height) MeasureNotification(string message)
+		{
+			var desktop = _windowSystem.DesktopDimensions;
+			var lines = message.Split('\n');
+			int natural = lines.Max(line => Parsing.MarkupParser.StripLength(line)) + ControlDefaults.NotificationHorizontalPadding;
+			int width = Math.Min(natural, desktop.Width);
+
+			int rows = lines.Length;
+			if (width < natural)
+			{
+				int textWidth = Math.Max(1, width - ControlDefaults.NotificationHorizontalPadding);
+				rows = Parsing.MarkupParser.ParseLines(message, textWidth, Color.White, Color.Black).Count;
+			}
+
+			return (width, Math.Min(rows + ControlDefaults.NotificationVerticalPadding, desktop.Height));
+		}
+
 		private Window CreateNotificationWindow(
 			string notificationId,
 			string title,
@@ -314,14 +330,14 @@ namespace SharpConsoleUI.Core
 			bool blockUi,
 			Window? parentWindow)
 		{
-			var messageWidth = Parsing.MarkupParser.StripLength(message) + ControlDefaults.NotificationHorizontalPadding;
-			var messageHeight = message.Split('\n').Length + ControlDefaults.NotificationVerticalPadding;
+			var (messageWidth, messageHeight) = MeasureNotification(message);
+			var desktop = _windowSystem.DesktopDimensions;
 
 			var notificationWindow = new Window(_windowSystem, parentWindow)
 			{
 				Title = string.IsNullOrWhiteSpace(title) ? severity.Name ?? "Notification" : title,
-				Left = _windowSystem.DesktopDimensions.Width / 2 - messageWidth / 2,
-				Top = _windowSystem.DesktopDimensions.Height / 2 - 2,
+				Left = Math.Max(0, desktop.Width / 2 - messageWidth / 2),
+				Top = Math.Max(0, Math.Min(desktop.Height / 2 - 2, desktop.Height - messageHeight)),
 				Width = messageWidth,
 				Height = messageHeight,
 				BackgroundColor = severity.WindowBackgroundColor(_windowSystem),
@@ -411,13 +427,14 @@ namespace SharpConsoleUI.Core
 		{
 			var cts = new CancellationTokenSource();
 			_timeoutCancellations[notificationId] = cts;
+			var token = cts.Token; // reading it from the source throws once a dismissal has disposed that
 
 			Task.Run(async () =>
 			{
 				try
 				{
-					await Task.Delay(timeoutMs, cts.Token);
-					if (!cts.Token.IsCancellationRequested)
+					await Task.Delay(timeoutMs, token);
+					if (!token.IsCancellationRequested)
 					{
 						// Marshal to UI thread — DismissNotification mutates UI state
 						_windowSystem.EnqueueOnUIThread(() => DismissNotification(notificationId), "notificationStateService.Delay");
@@ -427,7 +444,7 @@ namespace SharpConsoleUI.Core
 				{
 					// Timeout was cancelled (notification dismissed manually)
 				}
-			}, cts.Token);
+			}, token);
 		}
 
 		private bool DismissNotificationInternal(NotificationInfo notification, bool suppressEvents = false)
@@ -440,7 +457,6 @@ namespace SharpConsoleUI.Core
 			{
 				var previousState = _currentState;
 
-				_logService?.LogDebug($"Dismissing notification: {notification.Title} (ID: {notification.Id})", "Notification");
 
 				// Cancel timeout if active
 				if (_timeoutCancellations.TryGetValue(notification.Id, out var cts))

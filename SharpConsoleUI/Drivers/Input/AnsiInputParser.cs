@@ -42,13 +42,24 @@ namespace SharpConsoleUI.Drivers.Input
 		private readonly List<byte> _pending = new(MaxPendingBytes);
 		private readonly StringBuilder _csiParams = new(32);
 		private bool _csiIsSgr; // CSI sequence started with '<' (SGR mouse)
+		private bool _csiIsPrivate;
 		private int _utf8Remaining;
 		private readonly byte[] _utf8Buffer = new byte[Utf8MaxBytes];
 		private int _utf8Index;
 		private readonly byte[] _x10MouseBuffer = new byte[X10MouseByteCount];
 		private int _x10MouseIndex;
+		private int _x10PressedButton; // 0 = left, 1 = middle, 2 = right
 		private readonly List<byte> _pasteBytes = new();
 		private bool _apcSawEscape; // the previous APC byte was ESC, so ESC \\ ends it
+		private bool _apcUnconfirmed; // only ESC _ so far: a reply's introducer, or Alt+underscore
+		private int _apcLength;
+		/// <summary>
+		/// Whether the terminal was asked to report focus (mode 1004). When set, a bare
+		/// <c>ESC [ I</c> is a focus-in and a bare <c>ESC [ O</c> a focus-out; otherwise
+		/// <c>ESC [ I</c> keeps its old reading as Tab.
+		/// </summary>
+		public bool ReportsFocus { get; init; }
+
 		private static readonly byte[] PasteEnd = { 0x1b, (byte)'[', (byte)'2', (byte)'0', (byte)'1', (byte)'~' };
 
 		/// <summary>
@@ -94,7 +105,7 @@ namespace SharpConsoleUI.Drivers.Input
 						break;
 
 					case State.Apc:
-						ProcessApc(b);
+						ProcessApc(b, events);
 						break;
 				}
 			}
@@ -148,6 +159,13 @@ namespace SharpConsoleUI.Drivers.Input
 				_pasteBytes.Clear();
 				_state = State.Ground;
 			}
+			else if (_state == State.Apc)
+			{
+				// Nothing followed ESC _, so it was the chord. A reply cut short is not input: drop it.
+				if (_apcUnconfirmed)
+					events.Add(AltUnderscore());
+				_state = State.Ground;
+			}
 
 			return events;
 		}
@@ -161,10 +179,21 @@ namespace SharpConsoleUI.Drivers.Input
 			_pending.Clear();
 			_csiParams.Clear();
 			_csiIsSgr = false;
+			_csiIsPrivate = false;
 			_utf8Remaining = 0;
 			_utf8Index = 0;
 			_x10MouseIndex = 0;
+			_pasteBytes.Clear();
+			_apcSawEscape = false;
+			_apcUnconfirmed = false;
 		}
+
+		/// <summary>
+		/// Whether what has arrived could still be a complete key on its own, so that only a pause can
+		/// settle it. The reader calls <see cref="Flush"/> when nothing follows in time.
+		/// </summary>
+		internal bool IsAwaitingFollowUp =>
+			_state == State.Escape || (_state == State.Apc && _apcUnconfirmed);
 
 		private void ProcessGround(byte b, List<InputEvent> events)
 		{
@@ -189,13 +218,22 @@ namespace SharpConsoleUI.Drivers.Input
 			// as ESC pairs. Same reply, same rule: it is not typing.
 			if (b == 0x9F)
 			{
-				_state = State.Apc;
-				_apcSawEscape = false;
-				_pending.Clear();
+				BeginApc(unconfirmed: false);
 				return;
 			}
 
 			// Ctrl+Letter: 0x01-0x1A (except Tab=0x09, Enter=0x0D)
+			//
+			// Shift is reported as absent, and here that is a fact rather than a shortcut: a control
+			// byte carries no case, so Ctrl+O and Ctrl+Shift+O are the SAME byte (0x0F) on a pty.
+			// Nothing in this stream distinguishes them. (The Windows driver's equivalent branch does
+			// report it, because a console key record carries the modifier alongside the character --
+			// see NetConsoleDriver.BuildControlCharKey and issue #95.) Recovering it on Unix needs a
+			// terminal sending one of the extended forms, which DO carry it and which this parser
+			// decodes: see TryModifyOtherKeys (CSI 27;mod;code~) and DispatchCsiU (CSI code;mod u).
+			// Verified against a real pty: tmux sends 0x0F for both Ctrl+O and Ctrl+Shift+O, while
+			// the extended forms reach the two shortcuts separately. The library does not itself
+			// negotiate either protocol, so whether they arrive is up to the terminal.
 			if (b >= 0x01 && b <= 0x1A)
 			{
 				switch (b)
@@ -277,22 +315,52 @@ namespace SharpConsoleUI.Drivers.Input
 		/// tail as keys, which is the bug this exists to stop.
 		/// </para>
 		/// </remarks>
-		private void ProcessApc(byte b)
+		private void BeginApc(bool unconfirmed)
 		{
+			_state = State.Apc;
+			_apcSawEscape = false;
+			_apcUnconfirmed = unconfirmed;
+			_apcLength = 0;
+			_pending.Clear();
+		}
+
+		private static KeyInputEvent AltUnderscore() =>
+			new(new ConsoleKeyInfo('_', CharToConsoleKey('_'), false, true, false));
+
+		private void ProcessApc(byte b, List<InputEvent> events)
+		{
+			if (_apcUnconfirmed)
+			{
+				_apcUnconfirmed = false;
+
+				// The only reply this state exists for is Kitty's, and it always opens with G. Anything
+				// else means the user pressed Alt+underscore; treating that as a reply swallowed every
+				// key after it, the exit key included.
+				if (b != (byte)'G')
+				{
+					events.Add(AltUnderscore());
+					_state = State.Ground;
+					ProcessGround(b, events);
+					return;
+				}
+			}
+
 			if (_apcSawEscape)
 			{
+				_apcSawEscape = false;
+
 				// ESC \ is ST and ends it. ESC anything-else is a malformed reply; treat the ESC as
 				// the start of a fresh sequence rather than staying stuck here forever.
 				if (b == (byte)'\\')
 				{
 					_state = State.Ground;
-					_apcSawEscape = false;
 					return;
 				}
 
-				_apcSawEscape = false;
-				if (b != 0x1B)
-					return;   // still inside the APC payload
+				_state = State.Escape;
+				_pending.Clear();
+				ProcessEscape(b, events);
+				return;
 			}
 
 			if (b == 0x1B)
@@ -305,6 +373,14 @@ namespace SharpConsoleUI.Drivers.Input
 			{
 				_state = State.Ground;
 				return;
+			}
+
+			// A reply is one short line of text. A control byte, or far too much payload, means its
+			// terminator was lost and this is the user typing.
+			if (b < 0x20 || ++_apcLength > MaxPendingBytes)
+			{
+				_state = State.Ground;
+				ProcessGround(b, events);
 			}
 
 			// Everything else is payload, and is dropped.
@@ -320,6 +396,7 @@ namespace SharpConsoleUI.Drivers.Input
 				_state = State.CsiParam;
 				_csiParams.Clear();
 				_csiIsSgr = false;
+				_csiIsPrivate = false;
 				return;
 			}
 
@@ -337,9 +414,7 @@ namespace SharpConsoleUI.Drivers.Input
 			// portal that closes on any key closed the moment its image finished uploading.
 			if (b == '_')
 			{
-				_state = State.Apc;
-				_apcSawEscape = false;
-				_pending.Clear();
+				BeginApc(unconfirmed: true);
 				return;
 			}
 
@@ -363,7 +438,23 @@ namespace SharpConsoleUI.Drivers.Input
 
 		private void ProcessCsiParam(byte b, List<InputEvent> events)
 		{
+			// Far longer than any real sequence: stop collecting, but keep swallowing up to its end, or
+			// the rest would be delivered as typing.
+			if (_pending.Count > MaxPendingBytes)
+			{
+				if (b >= 0x40 && b <= 0x7E) AbandonCsi(events);
+				return;
+			}
+
 			_pending.Add(b);
+
+			// ? > = mark a terminal's own replies. Dropped, they turned the answer to a keyboard
+			// protocol query into a keystroke.
+			if (_csiParams.Length == 0 && (b == '?' || b == '>' || b == '='))
+			{
+				_csiIsPrivate = true;
+				return;
+			}
 
 			// Check for SGR mouse prefix
 			if (_csiParams.Length == 0 && b == '<')
@@ -374,7 +465,7 @@ namespace SharpConsoleUI.Drivers.Input
 			}
 
 			// Collect digits, semicolons, and intermediate bytes
-			if ((b >= '0' && b <= '9') || b == ';')
+			if ((b >= '0' && b <= '9') || b == ';' || b == ':')
 			{
 				_csiParams.Append((char)b);
 				return;
@@ -393,20 +484,28 @@ namespace SharpConsoleUI.Drivers.Input
 				}
 				return;
 			}
-
-			// Overflow protection
-			if (_pending.Count > MaxPendingBytes)
-			{
-				events.Add(new UnknownSequenceEvent(_pending.ToArray()));
-				_state = State.Ground;
-				_pending.Clear();
-				_csiParams.Clear();
-			}
 		}
+
+		/// <summary>Reports the sequence being collected as unknown and starts over.</summary>
+		private void AbandonCsi(List<InputEvent> events)
+		{
+			events.Add(new UnknownSequenceEvent(_pending.ToArray()));
+			_state = State.Ground;
+			_pending.Clear();
+			_csiParams.Clear();
+		}
+
+		/// <summary>
+		/// Drops kitty's sub-parameters: <c>97:65;1:1</c> is key 97 with modifier 1, and the parts after
+		/// each colon (the shifted key, the event type) only refine that.
+		/// </summary>
+		private static string WithoutSubParameters(string parameters) =>
+			parameters.Contains(':')
+				? string.Join(';', parameters.Split(';').Select(p => p.Split(':')[0]))
+				: parameters;
 
 		private void ProcessSs3(byte b, List<InputEvent> events)
 		{
-			_pending.Add(b);
 			_state = State.Ground;
 			_pending.Clear();
 
@@ -425,7 +524,7 @@ namespace SharpConsoleUI.Drivers.Input
 				case 'H': events.Add(MakeKey(ConsoleKey.Home, false, false, false)); break;
 				case 'F': events.Add(MakeKey(ConsoleKey.End, false, false, false)); break;
 				default:
-					events.Add(new UnknownSequenceEvent(_pending.ToArray()));
+					events.Add(new UnknownSequenceEvent(new[] { (byte)0x1B, (byte)'O', b }));
 					break;
 			}
 		}
@@ -453,8 +552,10 @@ namespace SharpConsoleUI.Drivers.Input
 				string decoded = Encoding.UTF8.GetString(_utf8Buffer, 0, _utf8Index);
 				if (decoded.Length > 0)
 				{
-					char c = decoded[0];
-					events.Add(new KeyInputEvent(new ConsoleKeyInfo(c, ConsoleKey.NoName, false, false, false)));
+					// A character outside the BMP is two UTF-16 units and a key carries one, so it takes
+					// two events, as Console.ReadKey delivers it. Sending only the first left half an emoji.
+					foreach (char c in decoded)
+						events.Add(new KeyInputEvent(new ConsoleKeyInfo(c, ConsoleKey.NoName, false, false, false)));
 				}
 				_utf8Index = 0;
 				_state = State.Ground;
@@ -515,12 +616,20 @@ namespace SharpConsoleUI.Drivers.Input
 			}
 			else if (baseButton == 3)
 			{
-				// X10: button 3 in non-SGR means "button released" (no per-button release info)
-				flags.Add(MouseFlags.Button1Released);
+				// X10: button 3 in non-SGR means "button released", without saying which. It is the one
+				// that went down last.
+				flags.Add(_x10PressedButton switch
+				{
+					1 => MouseFlags.Button2Released,
+					2 => MouseFlags.Button3Released,
+					_ => MouseFlags.Button1Released,
+				});
+				_x10PressedButton = 0;
 			}
 			else
 			{
 				// Button press
+				_x10PressedButton = baseButton;
 				switch (baseButton)
 				{
 					case 0: flags.Add(MouseFlags.Button1Pressed); break;
@@ -558,7 +667,7 @@ namespace SharpConsoleUI.Drivers.Input
 
 		private void DispatchCsi(char finalByte, List<InputEvent> events)
 		{
-			string paramStr = _csiParams.ToString();
+			string paramStr = WithoutSubParameters(_csiParams.ToString());
 
 			// SGR mouse: ESC [ < params M/m
 			if (_csiIsSgr && (finalByte == 'M' || finalByte == 'm'))
@@ -579,6 +688,20 @@ namespace SharpConsoleUI.Drivers.Input
 			// two numbers it exists to deliver. Requiring both — and requiring them numeric — keeps
 			// `ESC[R` and modified forms like `ESC[1;5R` (Ctrl+F3) working as keys.
 			if (finalByte == 'R' && IsCursorPositionReport(paramStr)) return;
+
+			if (_csiIsPrivate)
+			{
+				events.Add(new UnknownSequenceEvent(_pending.ToArray()));
+				return;
+			}
+
+			// FOCUS REPORT — only while asked for. A focus report has no parameters, which keeps
+			// Ctrl+Tab's `ESC [ 1;5 I` a key even then.
+			if (ReportsFocus && paramStr.Length == 0 && (finalByte == 'I' || finalByte == 'O'))
+			{
+				events.Add(new FocusInputEvent(finalByte == 'I'));
+				return;
+			}
 
 			// Parse modifiers from CSI sequences like "1;5A" (Ctrl+Up)
 			ParseModifiers(paramStr, out string numericPart, out bool shift, out bool alt, out bool ctrl);
@@ -614,7 +737,29 @@ namespace SharpConsoleUI.Drivers.Input
 						_state = State.Paste; // Parse loop must NOT overwrite this (positive-match reset only on CsiParam)
 						break;
 					}
+					// xterm modifyOtherKeys: ESC [ 27 ; <mod> ; <code> ~ — a modified key that has
+					// no control code of its own to arrive as. Three parameters, so a bare
+					// `ESC [ 27 ~` is untouched and still falls through below.
+					if (numericPart == "27" && TryModifyOtherKeys(paramStr, out var otherKey))
+					{
+						events.Add(otherKey);
+						break;
+					}
 					DispatchTilde(numericPart, shift, alt, ctrl, events);
+					break;
+
+				// win32-input-mode: ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _ — the raw Windows console
+				// key record, which is the only form that still carries ControlKeyState once
+				// ENABLE_VIRTUAL_TERMINAL_INPUT has zeroed it on the legacy path (issue #95).
+				case '_':
+					DispatchWin32Input(paramStr, events);
+					break;
+
+				// Kitty / fixterms "CSI u": ESC [ <code> ; <mod> u, where <code> is the Unicode
+				// code point of the key. The modifier section is optional, and Kitty appends
+				// further sections (event type, associated text) that are ignored here.
+				case 'u':
+					DispatchCsiU(paramStr, events, _pending);
 					break;
 
 				// Legacy X10 mouse: CSI M <button> <x> <y> (3 raw bytes follow)
@@ -997,6 +1142,268 @@ namespace SharpConsoleUI.Drivers.Input
 
 			// Row 1 collides with the modifier form; every other row is a report outright.
 			return row != 1 || col > 16;
+		}
+
+		/// <summary>
+		/// Decodes a win32-input-mode report, <c>CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _</c>.
+		/// </summary>
+		/// <remarks>
+		/// <para>
+		/// This is the Windows console key record verbatim: virtual key, scan code, Unicode
+		/// character, key-down flag, <c>ControlKeyState</c> and repeat count. It exists because
+		/// conhost zeroes <c>ControlKeyState</c> on the legacy path once
+		/// <c>ENABLE_VIRTUAL_TERMINAL_INPUT</c> is set, which is what makes Ctrl+Shift+O arrive as
+		/// Ctrl+O (issue #95). Here the modifiers survive.
+		/// </para>
+		/// <para>
+		/// Three things are deliberately dropped. Key-UP reports (<c>Kd=0</c>), because delivering
+		/// them doubles every keystroke. Bare modifier presses, because they type nothing and the
+		/// modifier reaches the application on the next real key. And malformed reports, which are
+		/// reported as unknown rather than guessed at - the same rule that stops a cursor-position
+		/// reply being delivered as F3.
+		/// </para>
+		/// <para>
+		/// The key is named from the virtual key using THIS library's spelling, not kitty's: Ctrl+H
+		/// stays <see cref="ConsoleKey.Backspace"/> rather than becoming Ctrl+'h'. A key must not
+		/// change identity because the terminal chose a richer encoding - controls and adopter code
+		/// test these names directly.
+		/// </para>
+		/// </remarks>
+		private void DispatchWin32Input(string paramStr, List<InputEvent> events)
+		{
+			if (!TryDecodeWin32Input(paramStr, out ConsoleKeyInfo? key))
+			{
+				events.Add(new UnknownSequenceEvent(_pending.ToArray()));
+				return;
+			}
+
+			if (key.HasValue)
+				events.Add(new KeyInputEvent(key.Value));
+		}
+
+		/// <summary>
+		/// Decodes the parameters of a win32-input-mode report (everything between <c>ESC [</c> and
+		/// the final <c>_</c>). Shared with the Windows reader in <see cref="NetConsoleDriver"/>,
+		/// which collects sequences itself rather than through this parser.
+		/// </summary>
+		/// <returns>
+		/// False when the report is malformed. True otherwise, with <paramref name="key"/> null when
+		/// the report is well-formed but is not a keystroke (key-up, bare modifier, nothing to name).
+		/// </returns>
+		internal static bool TryDecodeWin32Input(string paramStr, out ConsoleKeyInfo? key)
+		{
+			key = null;
+			var parts = paramStr.Split(';');
+
+			// All six fields are required: a short report is not this sequence.
+			if (parts.Length < 6
+				|| !int.TryParse(parts[0], out int vk)
+				|| !int.TryParse(parts[2], out int uc)
+				|| !int.TryParse(parts[3], out int keyDown)
+				|| !int.TryParse(parts[4], out int controlKeyState)
+				|| !int.TryParse(parts[5], out int repeatCount)
+				|| repeatCount < 1)
+				return false;
+
+			// A key-up is half of a keystroke already delivered on the way down.
+			if (keyDown == 0) return true;
+
+			// A bare modifier press types nothing; the modifier arrives with the next real key.
+			if (IsModifierVirtualKey(vk)) return true;
+
+			bool ctrl = (controlKeyState & (LeftCtrlPressed | RightCtrlPressed)) != 0;
+			bool alt = (controlKeyState & (LeftAltPressed | RightAltPressed)) != 0;
+			bool shift = (controlKeyState & ShiftPressed) != 0;
+
+			ConsoleKey consoleKey = VirtualKeyToConsoleKey(vk);
+			char c = uc == 0 ? '\0' : (char)uc;
+
+			// Neither a key to name nor a character to insert: nothing happened.
+			if (consoleKey == ConsoleKey.None && c == '\0') return true;
+
+			// Punctuation that types nothing by itself is a dead key: the accent arrives with the letter.
+			if (c == '\0' && IsPunctuationVirtualKey(vk) && !ctrl && !alt) return true;
+
+			key = new ConsoleKeyInfo(c, consoleKey, shift, alt, ctrl);
+			return true;
+		}
+
+		// ControlKeyState bits, as the Windows console reports them. Ctrl and Alt are reported per
+		// side, and either side means the modifier is held.
+		private const int RightAltPressed = 0x0001;
+		private const int LeftAltPressed = 0x0002;
+		private const int RightCtrlPressed = 0x0004;
+		private const int LeftCtrlPressed = 0x0008;
+		private const int ShiftPressed = 0x0010;
+
+		/// <summary>VK_OEM_1 to VK_OEM_3 (with plus, comma, minus and period), VK_OEM_4 to VK_OEM_8, VK_OEM_102.</summary>
+		private static bool IsPunctuationVirtualKey(int vk) =>
+			vk is (>= 0xBA and <= 0xC0) or (>= 0xDB and <= 0xDF) or 0xE2;
+
+		/// <summary>A key that only modifies others, and so is not itself a keystroke.</summary>
+		private static bool IsModifierVirtualKey(int vk) => vk switch
+		{
+			0x10 or 0x11 or 0x12 => true,   // Shift, Control, Menu(Alt)
+			0xA0 or 0xA1 => true,           // L/R Shift
+			0xA2 or 0xA3 => true,           // L/R Control
+			0xA4 or 0xA5 => true,           // L/R Menu(Alt)
+			0x14 => true,                   // Caps Lock
+			0x90 or 0x91 => true,           // Num Lock, Scroll Lock
+			_ => false,
+		};
+
+		/// <summary>
+		/// Maps a Windows virtual key code to the <see cref="ConsoleKey"/> this library reports,
+		/// or <see cref="ConsoleKey.None"/> when there is no name for it.
+		/// </summary>
+		/// <remarks>
+		/// <see cref="ConsoleKey"/>'s values are the virtual key codes for every key named here, so
+		/// the mapping is a RANGE CHECK rather than a table: casting an unvalidated code would
+		/// invent names for codes that have none. Letters, digits, function keys, the numeric keypad
+		/// and the named editing keys all pass through; anything else is left unnamed, and its
+		/// character still types.
+		/// </remarks>
+		private static ConsoleKey VirtualKeyToConsoleKey(int vk)
+		{
+			// Letters and digits: VK_A-VK_Z and VK_0-VK_9 equal ConsoleKey.A-Z / D0-D9.
+			if ((vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39))
+				return (ConsoleKey)vk;
+
+			// F1-F24, numeric keypad, and the arrows/editing block.
+			if (vk >= 0x70 && vk <= 0x87) return (ConsoleKey)vk;   // VK_F1-VK_F24
+			if (vk >= 0x60 && vk <= 0x69) return (ConsoleKey)vk;   // VK_NUMPAD0-9
+			if (vk >= 0x21 && vk <= 0x28) return (ConsoleKey)vk;   // PageUp..DownArrow
+			if (vk >= 0x2D && vk <= 0x2E) return (ConsoleKey)vk;   // Insert, Delete
+
+			// Punctuation, named by position as the console itself does: which character it types depends
+			// on the layout, and arrives separately.
+			if (IsPunctuationVirtualKey(vk)) return (ConsoleKey)vk;
+
+			return vk switch
+			{
+				0x08 => ConsoleKey.Backspace,
+				0x09 => ConsoleKey.Tab,
+				0x0C => ConsoleKey.Clear,
+				0x0D => ConsoleKey.Enter,
+				0x13 => ConsoleKey.Pause,
+				0x1B => ConsoleKey.Escape,
+				0x20 => ConsoleKey.Spacebar,
+				0x29 => ConsoleKey.Select,
+				0x2A => ConsoleKey.Print,
+				0x2B => ConsoleKey.Execute,
+				0x2C => ConsoleKey.PrintScreen,
+				0x2F => ConsoleKey.Help,
+				0x5B => ConsoleKey.LeftWindows,
+				0x5C => ConsoleKey.RightWindows,
+				0x5D => ConsoleKey.Applications,
+				0x5F => ConsoleKey.Sleep,
+				0x6A => ConsoleKey.Multiply,
+				0x6B => ConsoleKey.Add,
+				0x6C => ConsoleKey.Separator,
+				0x6D => ConsoleKey.Subtract,
+				0x6E => ConsoleKey.Decimal,
+				0x6F => ConsoleKey.Divide,
+				_ => ConsoleKey.None,
+			};
+		}
+
+		/// <summary>
+		/// Decodes xterm's <c>modifyOtherKeys</c> report, <c>CSI 27 ; mod ; code ~</c>.
+		/// </summary>
+		/// <param name="paramStr">The CSI parameter string, expected as <c>27;mod;code</c>.</param>
+		/// <param name="key">The decoded keystroke, when the form matches.</param>
+		/// <returns><c>true</c> when this was a well-formed report and <paramref name="key"/> is set.</returns>
+		/// <remarks>
+		/// A terminal sends this for a modified key that has no distinct control code: Ctrl+O and
+		/// Ctrl+Shift+O both collapse to 0x0F as a raw byte, and this form is how the two are told
+		/// apart (issue #95). Returning <c>false</c> leaves the sequence to the ordinary tilde
+		/// handling, so a bare <c>CSI 27 ~</c> and anything malformed are not turned into keys.
+		/// </remarks>
+		private static bool TryModifyOtherKeys(string paramStr, out KeyInputEvent key)
+		{
+			key = default!;
+
+			var parts = paramStr.Split(';');
+			if (parts.Length != 3) return false;
+			if (!int.TryParse(parts[2], out int codePoint)) return false;
+
+			DecodeXtermModifier(parts[1], out bool shift, out bool alt, out bool ctrl);
+			key = KeyFromCodePoint(codePoint, shift, alt, ctrl);
+			return true;
+		}
+
+		/// <summary>
+		/// Decodes the Kitty / fixterms <c>CSI u</c> form, <c>CSI code ; mod u</c>.
+		/// </summary>
+		/// <remarks>
+		/// The modifier section is optional (<c>CSI code u</c> is an unmodified key), and Kitty adds
+		/// further sections after it which carry event type and associated text; those are ignored,
+		/// but their presence must not stop the key decoding. A non-numeric code point is not a key
+		/// and is reported as an unknown sequence, the same as any other sequence this parser cannot
+		/// make sense of.
+		/// </remarks>
+		private static void DispatchCsiU(string paramStr, List<InputEvent> events, List<byte> pending)
+		{
+			var parts = paramStr.Split(';');
+
+			if (!int.TryParse(parts[0], out int codePoint))
+			{
+				events.Add(new UnknownSequenceEvent(pending.ToArray()));
+				return;
+			}
+
+			bool shift = false, alt = false, ctrl = false;
+			if (parts.Length >= 2)
+				DecodeXtermModifier(parts[1], out shift, out alt, out ctrl);
+
+			events.Add(KeyFromCodePoint(codePoint, shift, alt, ctrl));
+		}
+
+		/// <summary>
+		/// Decodes the xterm modifier parameter: 1 is none, and the value above that is a bitmask of
+		/// Shift(1) / Alt(2) / Ctrl(4). This is the same encoding the arrow keys already use.
+		/// </summary>
+		private static void DecodeXtermModifier(string value, out bool shift, out bool alt, out bool ctrl)
+		{
+			shift = false;
+			alt = false;
+			ctrl = false;
+
+			if (!int.TryParse(value, out int modCode)) return;
+
+			modCode--; // 1 means "no modifiers"
+			shift = (modCode & 1) != 0;
+			alt = (modCode & 2) != 0;
+			ctrl = (modCode & 4) != 0;
+		}
+
+		/// <summary>
+		/// Builds a keystroke from a Unicode code point reported by one of the modified-key forms.
+		/// </summary>
+		/// <remarks>
+		/// Keys with a name of their own keep it, so Ctrl+Enter reported this way is still
+		/// <see cref="ConsoleKey.Enter"/> rather than a letter. Everything else goes through
+		/// <see cref="CharToConsoleKey"/>, the mapping both input backends share, and keeps the
+		/// character it produced because the typing paths consume it.
+		/// </remarks>
+		private static KeyInputEvent KeyFromCodePoint(int codePoint, bool shift, bool alt, bool ctrl)
+		{
+			switch (codePoint)
+			{
+				case 13: return new KeyInputEvent(new ConsoleKeyInfo('\r', ConsoleKey.Enter, shift, alt, ctrl));
+				case 9: return new KeyInputEvent(new ConsoleKeyInfo('\t', ConsoleKey.Tab, shift, alt, ctrl));
+				case 8:
+				case 127: return new KeyInputEvent(new ConsoleKeyInfo('\b', ConsoleKey.Backspace, shift, alt, ctrl));
+				case 27: return new KeyInputEvent(new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, shift, alt, ctrl));
+				case 32: return new KeyInputEvent(new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, shift, alt, ctrl));
+			}
+
+			char c = (char)codePoint;
+			ConsoleKey mapped = CharToConsoleKey(c);
+
+			// NoName means there is no sensible ConsoleKey; the character is still what was typed.
+			return new KeyInputEvent(new ConsoleKeyInfo(
+				c, mapped == ConsoleKey.NoName ? ConsoleKey.None : mapped, shift, alt, ctrl));
 		}
 
 		private static void ParseModifiers(string paramStr, out string numericPart, out bool shift, out bool alt, out bool ctrl)

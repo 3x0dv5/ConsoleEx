@@ -38,6 +38,122 @@ falls back to `ConsolePal` and logs that it did.
 It also implements `IGraphicsProtocol`, which is how inline images reach terminals that
 support the Kitty graphics protocol.
 
+### Terminal focus
+
+Set `ReportFocus` and the terminal says when its own window gains or loses the desktop's
+focus (DEC mode 1004):
+
+```csharp
+var driver = new NetConsoleDriver(new NetConsoleDriverOptions { ReportFocus = true });
+var windowSystem = new ConsoleWindowSystem(driver);
+
+windowSystem.TerminalFocusChanged += (_, e) => status.Text = e.Focused ? "" : "away";
+```
+
+`TerminalFocusChanged` is raised on the UI thread. A terminal without mode 1004 never raises
+it, so treat silence as "unknown". With `ReportFocus` off (the default) a bare `ESC [ I` is
+read as Tab, as it always was. Focus is decoded by the Unix reader only.
+
+### Keys the legacy encoding merges
+
+A terminal's legacy key encoding cannot tell Ctrl+Enter or Shift+Enter from Enter, Ctrl+I from
+Tab, or Ctrl+H from Backspace. Terminals that implement the kitty keyboard protocol (kitty, WezTerm,
+Ghostty, foot, Alacritty, iTerm2) report them apart when asked:
+
+```csharp
+var driver = new NetConsoleDriver(new NetConsoleDriverOptions { KittyKeyboard = true });
+var windowSystem = new ConsoleWindowSystem(driver);
+```
+
+The driver pushes level 1 (`CSI > 1 u`) at start and pops it at stop; the keys arrive as
+`CSI code ; modifiers u`, which the parser decodes. Off by default, because Ctrl+letter then
+arrives as the letter with Control rather than as a control character. Unix only.
+
+### Sequences the parser does not decode
+
+`UnrecognizedInput` carries the bytes of any sequence the parser could not decode — a terminal
+reply the app asked for, a focus report, a key protocol extension — instead of dropping it. It is
+raised on the input thread.
+
+```csharp
+driver.UnrecognizedInput += (_, e) => log.Debug($"terminal sent {e.Text.Replace("\x1b", "ESC")}");
+```
+
+### Title, pointer and other terminal writes
+
+The driver writes a few things on request, each under the same lock as the frames, so none
+lands in the middle of one:
+
+```csharp
+driver.SetTitle($"{document.Name} - Editor");  // OSC 2; the old title comes back on exit
+driver.SetPointerShape("pointer");             // OSC 22 (kitty, foot, Ghostty); null resets
+driver.WriteRaw("\x1b]9;Build finished\x1b\\"); // anything else, verbatim
+```
+
+- `SetTitle` saves the terminal's own title the first time and gives it back when the driver
+  stops. Control characters in the title are dropped, so a title built from untrusted text
+  cannot end the sequence early.
+- `SetPointerShape` takes a CSS cursor name (`pointer`, `text`, `ew-resize`, ...) and refuses
+  anything else. The pointer is reset when the driver stops.
+- `WriteRaw` checks nothing. Prefer a typed call where there is one.
+
+### Synchronized output
+
+Set `SynchronizedOutput` and each frame is wrapped in a synchronized update (DEC mode 2026),
+so a terminal that supports it shows the frame whole, never half drawn:
+
+```csharp
+var driver = new NetConsoleDriver(new NetConsoleDriverOptions { SynchronizedOutput = true });
+```
+
+A terminal that does not know mode 2026 ignores the two sequences. It is off by default only
+because it changes the bytes every frame writes.
+
+### Capabilities the application already knows
+
+At startup the Unix driver measures what the terminal really does with a few awkward
+characters. It writes a test glyph, asks where the cursor ended up with `ESC[6n`, and reads the
+reply. There is no other way to learn this, and getting it wrong misplaces every wide glyph on
+the screen.
+
+It is also four short bursts of bytes the application never asked to print, and up to 150ms of
+waiting each on a terminal that stays quiet. An application that already knows its terminal can
+say so instead:
+
+```csharp
+var driver = new NetConsoleDriver(new NetConsoleDriverOptions
+{
+    Capabilities = new TerminalCapabilityOverrides(
+        VS16Widening: true,
+        ZwjLigation: true,
+        Unicode16Widths: false,
+        KittyGraphics: false)
+});
+```
+
+Supply all four and the driver writes nothing at startup and waits for nothing. Supply one and
+only that probe is skipped:
+
+```csharp
+// Keep the other three; skip the one that writes a family emoji.
+Capabilities = new TerminalCapabilityOverrides(ZwjLigation: true)
+```
+
+| Capability | What its probe writes | Assumed when unprobed |
+|---|---|---|
+| `VS16Widening` | `✌️` + `ESC[6n` | `true` |
+| `ZwjLigation` | `👨‍👩‍👧‍👦` + `ESC[6n` | `true` |
+| `Unicode16Widths` | `☰` + `ESC[6n` | `false` |
+| `KittyGraphics` | a graphics query, no glyph | `false` |
+
+The values are carried rather than merely switched off because those fall-backs are
+assumptions, not facts. A caller who knows better states what is true; a caller who knows
+nothing should leave the probe alone, because a wrong value here is a layout bug with no
+symptom until a wide glyph appears.
+
+Each value is process-wide, like the capability it stands in for. The Windows path does not
+probe at all, so this changes nothing there.
+
 ### Rendering
 
 The driver allocates a `ConsoleBuffer` at startup. Writes accumulate into it, and `Flush()`
@@ -78,6 +194,8 @@ What it adds over the interface:
 | `SimulateKeyPress(...)` | Inject a keystroke |
 | `SimulateMouseEvent(...)` | Inject a click, move or wheel |
 | `SimulateScreenResize(w, h)` | **Resize** — impossible on a real driver |
+| `SimulateFocusChange(focused)` | Terminal window gained or lost the desktop's focus |
+| `SimulateUnrecognizedInput(seq)` | An escape sequence the parser does not decode |
 | `ClearHistory()` | Reset between phases |
 
 `SimulateScreenResize` is the one with no real-terminal equivalent. `NetConsoleDriver.ScreenSize`
@@ -181,7 +299,7 @@ What you must provide:
 | Screen | `ScreenSize`, `Clear()`, `Flush()` |
 | Writing | `SetNarrowCell(...)`, `FillCells(...)`, `WriteBufferRegion(...)` |
 | Cursor | `SetCursorPosition`, `SetCursorVisible`, `SetCursorShape`, `ResetCursorShape` |
-| Events | `KeyPressed`, `Paste`, `MouseEvent`, `ScreenResized` |
+| Events | `KeyPressed`, `Paste`, `MouseEvent`, `ScreenResized` (and optionally `UnrecognizedInput`, defaulted to never fire) |
 
 Things that are easy to get wrong:
 
@@ -201,6 +319,11 @@ Things that are easy to get wrong:
   decorations all travel with the cell; dropping them corrupts wide characters and CJK text.
 - **`InvalidateFrontBuffer()` has a default no-op implementation**, so a driver with no front
   buffer need not implement it.
+- **`FocusChanged` defaults to an event that never fires**, so a driver that cannot tell
+  need not implement it.
+
+- **`WriteRaw`, `SetTitle` and `SetPointerShape` default to doing nothing**, so a driver with
+  no terminal behind it need not implement them.
 - **`CaptureComposed()` defaults to returning `null`**, likewise. Implement it if your driver
   keeps a composed buffer — it is what lets a caller read the whole desktop
   ([Screen export](EXPORT.md)) without turning on diagnostics. Copy under whatever lock guards

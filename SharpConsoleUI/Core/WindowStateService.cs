@@ -182,7 +182,6 @@ namespace SharpConsoleUI.Core
 
 			lock (_lock)
 			{
-				_logService?.LogDebug($"Registering window: {window.Title} (ZIndex: {GetMaxZIndex() + 1})", "WindowState");
 
 				// Calculate Z-index
 				window.ZIndex = GetMaxZIndex() + 1;
@@ -226,7 +225,6 @@ namespace SharpConsoleUI.Core
 				if (!_windows.TryRemove(window.Guid, out _))
 					return;
 
-				_logService?.LogDebug($"Unregistering window: {window.Title}", "WindowState");
 
 				var previousActive = _currentState.ActiveWindow;
 				var newState = CreateStateSnapshot();
@@ -242,11 +240,22 @@ namespace SharpConsoleUI.Core
 
 				// Fire events
 				FireWindowEvent(window, WindowEventType.Closed);
+				EndInteractionWith(window);
 
 				if (previousActive == window)
 				{
 					FireWindowActivated(window, newState.ActiveWindow);
 				}
+			}
+		}
+
+		/// <summary>Ends a drag or resize aimed at a window that is leaving the screen.</summary>
+		internal void EndInteractionWith(Window window)
+		{
+			lock (_lock)
+			{
+				if (ReferenceEquals(CurrentDrag?.Window, window)) EndDrag();
+				if (ReferenceEquals(CurrentResize?.Window, window)) EndResize();
 			}
 		}
 
@@ -378,7 +387,6 @@ namespace SharpConsoleUI.Core
 					return;
 
 				var previousActive = _currentState.ActiveWindow;
-				_logService?.LogTrace($"Active window changing: {previousActive?.Title ?? "None"} -> {window?.Title ?? "None"}", "WindowState");
 
 				// Update active status on windows
 				previousActive?.SetIsActive(false);
@@ -407,13 +415,22 @@ namespace SharpConsoleUI.Core
 		}
 
 		/// <summary>
+		/// The windows cycling may land on, in Z-order: every window a modal is not blocking.
+		/// </summary>
+		private List<Window> CyclableWindows() =>
+			_windows.Values
+				.Where(w => _modalStateService?.IsActivationBlocked(w) != true)
+				.OrderBy(w => w.ZIndex)
+				.ToList();
+
+		/// <summary>
 		/// Activates the next window in Z-order.
 		/// </summary>
 		public void ActivateNextWindow()
 		{
 			lock (_lock)
 			{
-				var windows = _windows.Values.OrderBy(w => w.ZIndex).ToList();
+				var windows = CyclableWindows();
 				if (windows.Count == 0)
 					return;
 
@@ -438,7 +455,7 @@ namespace SharpConsoleUI.Core
 		{
 			lock (_lock)
 			{
-				var windows = _windows.Values.OrderBy(w => w.ZIndex).ToList();
+				var windows = CyclableWindows();
 				if (windows.Count == 0)
 					return;
 
@@ -921,7 +938,10 @@ namespace SharpConsoleUI.Core
 
 			var context = _getWindowSystem();
 
-			_logService?.LogDebug($"Adding window: {window.Title} (GUID: {window.Guid})", "Window");
+
+			// Read first: registering onto a desktop with no active window makes this one active in the
+			// service's state, so asking afterwards never activates the window itself.
+			bool nothingActive = context.ActiveWindow == null;
 
 			// Register window (handles ZIndex assignment and adding to collection)
 			RegisterWindow(window, activate: false);
@@ -930,18 +950,16 @@ namespace SharpConsoleUI.Core
 			if (window.IsModal && _modalStateService != null)
 			{
 				_modalStateService.PushModal(window, window.ParentWindow);
-				_logService?.LogDebug($"Modal window pushed: {window.Title}", "Modal");
 			}
 
 			// Activate the window if needed (through SetActiveWindow for modal logic)
-			if (context.ActiveWindow == null || activateWindow)
+			if (nothingActive || activateWindow)
 			{
 				context.SetActiveWindow(window);
 			}
 
 			window.WindowIsAdded();
 
-			_logService?.LogDebug($"Window added successfully: {window.Title}", "Window");
 			return window;
 		}
 
@@ -957,8 +975,6 @@ namespace SharpConsoleUI.Core
 				throw new InvalidOperationException("WindowSystemContext is not set");
 
 			var context = _getWindowSystem();
-
-			_logService?.LogDebug($"Closing modal window: {modalWindow.Title}", "Modal");
 
 			// Store the parent window before closing
 			Window? parentWindow = modalWindow.ParentWindow;
@@ -990,13 +1006,11 @@ namespace SharpConsoleUI.Core
 			var context = _getWindowSystem();
 			if (!context.Windows.ContainsKey(window.Guid)) return false;
 
-			_logService?.LogDebug($"Closing window: {window.Title} (GUID: {window.Guid}, Force: {force})", "Window");
 
 			// STEP 1: Check if close is allowed BEFORE any state changes
 			// This fires OnClosing and respects IsClosable (unless forced)
 			if (!window.CanClose(force))
 			{
-				_logService?.LogDebug($"Window close cancelled by OnClosing handler: {window.Title}", "Window");
 				return false;
 			}
 
@@ -1009,6 +1023,7 @@ namespace SharpConsoleUI.Core
 			{
 				_modalStateService.PopModal(window);
 			}
+			_modalStateService?.ReleaseChildrenOf(window);
 
 			// Clear focus state for this window
 
@@ -1029,9 +1044,9 @@ namespace SharpConsoleUI.Core
 				}
 				else if (context.Windows.Count > 0)
 				{
-					// Activate window with highest Z-Index
-					int maxZIndex = context.Windows.Values.Max(w => w.ZIndex);
-					var nextWindow = context.Windows.Values.FirstOrDefault(w => w.ZIndex == maxZIndex);
+					// The topmost window that is not minimized: activating a minimized one restores it,
+					// and closing one window must not bring back another the user had put away.
+					var nextWindow = FindNextActiveWindow(window);
 
 					if (nextWindow != null && _modalStateService != null)
 					{
@@ -1251,14 +1266,17 @@ namespace SharpConsoleUI.Core
 
 			var context = _getWindowSystem();
 
-			if (context.ActiveWindow != null)
-			{
-				context.ActiveWindow.SetIsActive(false);
-				context.ActiveWindow.Invalidate(Invalidation.Relayout);
+			// Read once: the window can close in between, from a thread of the application's own.
+			var active = context.ActiveWindow;
+			if (active == null) return;
 
-				// Clear ActiveWindow so clicking the same window again will re-activate it
-				var newState = CreateStateSnapshot() with { ActiveWindow = null };
-				UpdateStateInternal(newState);
+			active.SetIsActive(false);
+			active.Invalidate(Invalidation.Relayout);
+
+			// Clear ActiveWindow so clicking the same window again will re-activate it
+			lock (_lock)
+			{
+				UpdateStateInternal(CreateStateSnapshot() with { ActiveWindow = null });
 			}
 		}
 
@@ -1284,14 +1302,12 @@ namespace SharpConsoleUI.Core
 			// Check if window is registered in the system
 			if (!context.Windows.ContainsKey(window.Guid))
 			{
-				_logService?.LogTrace($"Cannot activate unregistered window: {window.Title}", "WindowState");
 				return;
 			}
 
 			// Check if activation is blocked by modal service
 			if (_modalStateService != null && _modalStateService.IsActivationBlocked(window))
 			{
-				_logService?.LogTrace($"Window activation blocked by modal: {window.Title}", "Modal");
 				var blockingModal = _modalStateService.GetBlockingModal(window);
 				if (blockingModal != null && blockingModal != ActiveWindow)
 				{
@@ -1341,7 +1357,6 @@ namespace SharpConsoleUI.Core
 				}
 			}
 
-			_logService?.LogTrace($"Window activated: {windowToActivate.Title}", "Window");
 		}
 
 		/// <summary>

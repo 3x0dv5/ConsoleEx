@@ -69,15 +69,86 @@ public class TableColumn
 		set { if (_minWidth == value) return; _minWidth = value; Owner?.OnColumnDisplayChanged(this, true, Invalidation.Relayout); }
 	}
 
-	private bool _noWrap = false;
+	private bool _wrap = false;
 
 	/// <summary>
-	/// Gets or sets whether text in this column should not wrap.
+	/// Gets or sets whether text in this column wraps onto further lines instead of being clipped
+	/// at the column's edge. Default is <c>false</c>.
 	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// A wrapping column makes its row as tall as the wrapped value needs, up to
+	/// <see cref="MaxLines"/>. Every other cell in that row is drawn on the row's first line
+	/// according to <see cref="VerticalAlignment"/>. Wrapping is word-based: a word is broken only
+	/// when it alone is wider than the column.
+	/// </para>
+	/// <para>
+	/// Each visible row of a wrapping column is measured on render, so the saving of leaving this
+	/// off on a large table is real. It is off by default for that reason as well as for
+	/// compatibility.
+	/// </para>
+	/// </remarks>
+	public bool Wrap
+	{
+		get => _wrap;
+		set { if (_wrap == value) return; _wrap = value; Owner?.OnColumnDisplayChanged(this, true, Invalidation.Relayout); }
+	}
+
+	/// <summary>
+	/// Gets or sets whether text in this column should not wrap. This is the inverse of
+	/// <see cref="Wrap"/>: the two share one backing field and cannot disagree.
+	/// </summary>
+	/// <remarks>
+	/// Before the release that added <see cref="Wrap"/> this property was read by nothing, so it
+	/// reported <c>false</c> while no column ever wrapped. It now defaults to <c>true</c>, which
+	/// is what it always meant. No table renders differently; only the value reported changed.
+	/// </remarks>
 	public bool NoWrap
 	{
-		get => _noWrap;
-		set { if (_noWrap == value) return; _noWrap = value; Owner?.OnColumnDisplayChanged(this, false, Invalidation.Relayout); }
+		get => !Wrap;
+		set => Wrap = !value;
+	}
+
+	private int _maxLines = 0;
+
+	/// <summary>
+	/// Gets or sets the most lines a wrapping cell in this column may occupy. <c>0</c>, the
+	/// default, means no limit. Ignored when <see cref="Wrap"/> is <c>false</c>.
+	/// </summary>
+	/// <remarks>
+	/// When a value needs more lines than this allows, the last line kept ends with
+	/// <see cref="SharpConsoleUI.Configuration.ControlDefaults.TableWrapEllipsis"/> to show that
+	/// content was dropped. A value that fits within the limit gets no ellipsis.
+	/// </remarks>
+	public int MaxLines
+	{
+		get => _maxLines;
+		set { if (_maxLines == value) return; _maxLines = Math.Max(0, value); Owner?.OnColumnDisplayChanged(this, true, Invalidation.Relayout); }
+	}
+
+	private VerticalAlignment? _verticalAlignment;
+
+	/// <summary>
+	/// Gets or sets where this column's cell sits in a row taller than one line. Unset, the
+	/// table's <see cref="TableControl.CellVerticalAlignment"/> applies, which defaults to
+	/// <see cref="VerticalAlignment.Top"/>.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// Only has an effect in a row made tall by some other column's wrapping: with every row one
+	/// line there is nowhere to align to. It moves a cell within a height that is already decided,
+	/// so it never changes layout.
+	/// </para>
+	/// <para>
+	/// <see cref="VerticalAlignment.Fill"/> is treated as <see cref="VerticalAlignment.Top"/>. A
+	/// cell's text cannot stretch to fill a height, and refusing a valid enum value would be
+	/// worse than giving it the sensible reading.
+	/// </para>
+	/// </remarks>
+	public VerticalAlignment VerticalAlignment
+	{
+		get => _verticalAlignment ?? Owner?.CellVerticalAlignment ?? VerticalAlignment.Top;
+		set { if (_verticalAlignment == value) return; _verticalAlignment = value; Owner?.OnColumnDisplayChanged(this, false, Invalidation.Repaint); }
 	}
 
 	private Color? _headerColor;

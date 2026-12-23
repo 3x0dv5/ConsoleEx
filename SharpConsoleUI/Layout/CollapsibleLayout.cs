@@ -40,7 +40,9 @@ namespace SharpConsoleUI.Layout
 			var padding = panel?.Padding ?? new SharpConsoleUI.Layout.Padding(0, 0, 0, 0);
 			int paddingW = padding.Left + padding.Right;
 			int paddingH = padding.Top + padding.Bottom;
-			int overhead = headerH + marginH + bottomBorderRows + paddingH;
+			// Collapsed, only the header is drawn: no bottom border and no padding to make room for.
+			bool expanded = panel?.ShowsBody ?? true;
+			int overhead = headerH + marginH + (expanded ? bottomBorderRows + paddingH : 0);
 			int chromeW = marginW + (sideInset * 2) + paddingW;
 
 			int availW = Math.Max(0, constraints.MaxWidth - chromeW);
@@ -50,7 +52,6 @@ namespace SharpConsoleUI.Layout
 
 			// A collapsed panel contributes no body height — independent of each child's own Visible
 			// (so the panel does NOT clobber a caller's child.Visible just to hide the body).
-			bool expanded = panel?.IsExpanded ?? true;
 			int maxW = 0, sumH = 0;
 			if (expanded)
 			{
@@ -72,7 +73,7 @@ namespace SharpConsoleUI.Layout
 													  // real ceiling, so fill it — this keeps the collapsed header full-width and stops the
 													  // grid from re-flexing on collapse. In an UNBOUNDED/auto-width host (MaxWidth is
 													  // int.MaxValue or 0) there is no allocated width to fill, so fall back to content width.
-			bool boundedWidth = constraints.MaxWidth > 0 && constraints.MaxWidth != int.MaxValue;
+			bool boundedWidth = constraints.MaxWidth > 0 && !constraints.IsWidthEffectivelyUnbounded;
 			int resolvedW = panel?.Width
 				?? (boundedWidth
 					? Math.Max(maxW + chromeW, constraints.MaxWidth)
@@ -131,7 +132,7 @@ namespace SharpConsoleUI.Layout
 
 			// Collapsed → arrange every body child to nothing (panel hides the body without touching
 			// each child's own Visible). Expanded → a child's own Visible=false still hides just it.
-			bool expanded = panel?.IsExpanded ?? true;
+			bool expanded = panel?.ShowsBody ?? true;
 
 			// Share the leftover body height among Fill children, as VerticalStackLayout does (#83).
 			// This has to happen at ARRANGE time: a grid measures its cells a second time with an

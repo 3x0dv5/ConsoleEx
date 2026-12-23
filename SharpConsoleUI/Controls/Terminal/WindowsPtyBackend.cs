@@ -25,6 +25,7 @@ namespace SharpConsoleUI.Controls.Terminal;
 internal sealed class WindowsPtyBackend : IPtyBackend
 {
 	private IntPtr _hPcon = IntPtr.Zero;
+	private readonly object _hPconLock = new();
 	private IntPtr _hProcess = IntPtr.Zero;
 	private int _processId;
 	private Stream? _inputStream;   // parent writes keyboard input here
@@ -36,7 +37,6 @@ internal sealed class WindowsPtyBackend : IPtyBackend
 	public WindowsPtyBackend(string exe, string[]? args, int rows, int cols, string? workingDirectory = null, ILogService? logService = null)
 	{
 		_log = logService;
-		_log?.LogInfo($"WindowsPtyBackend: creating ConPTY ({rows}x{cols}) for exe='{exe}' cwd='{workingDirectory ?? "(inherit)"}'", "PTY");
 		// ── 1. Create anonymous pipes ─────────────────────────────────────────
 		//   Input pipe:  parent writes → ConPTY reads (keyboard input)
 		//   Output pipe: ConPTY writes → parent reads (terminal output)
@@ -112,7 +112,7 @@ internal sealed class WindowsPtyBackend : IPtyBackend
 			_hProcess = pi.hProcess;
 			_processId = pi.dwProcessId;
 			WinPtyNative.CloseHandle(pi.hThread); // we don't need the thread handle
-			_log?.LogInfo($"WindowsPtyBackend: ConPTY ready, childPid={_processId}", "PTY");
+			_log?.LogDebug($"WindowsPtyBackend: ConPTY ready, childPid={_processId}", "PTY");
 		}
 		finally
 		{
@@ -158,11 +158,15 @@ internal sealed class WindowsPtyBackend : IPtyBackend
 
 	public void Resize(int rows, int cols)
 	{
-		if (_hPcon == IntPtr.Zero) return;
-		_log?.LogDebug($"WindowsPtyBackend.Resize({rows}x{cols})", "PTY");
-		WinPtyNative.ResizePseudoConsole(
-			_hPcon,
-			new WinPtyNative.COORD { X = (short)cols, Y = (short)rows });
+		// The read thread closes the console when the child ends. Whoever takes the handle out under
+		// this lock knows that no resize is still using it.
+		lock (_hPconLock)
+		{
+			if (_hPcon == IntPtr.Zero) return;
+			WinPtyNative.ResizePseudoConsole(
+				_hPcon,
+				new WinPtyNative.COORD { X = (short)cols, Y = (short)rows });
+		}
 	}
 
 	/// <inheritdoc/>
@@ -175,7 +179,6 @@ internal sealed class WindowsPtyBackend : IPtyBackend
 	public void BeginShutdown()
 	{
 		if (Interlocked.Exchange(ref _shutdownBegun, 1) != 0) return;
-		_log?.LogDebug($"WindowsPtyBackend.BeginShutdown: closing ConPTY, pid={_processId}", "PTY");
 
 		// Close input first — signals EOF to the child's stdin.
 		try { _inputStream?.Dispose(); } catch { }
@@ -183,7 +186,13 @@ internal sealed class WindowsPtyBackend : IPtyBackend
 
 		// Close the ConPTY — this closes its internal outWrite handle, which causes
 		// the output pipe to deliver EOF to our Read loop.
-		var hPcon = Interlocked.Exchange(ref _hPcon, IntPtr.Zero);
+		// Closed outside the lock: closing can wait for the output to drain.
+		IntPtr hPcon;
+		lock (_hPconLock)
+		{
+			hPcon = _hPcon;
+			_hPcon = IntPtr.Zero;
+		}
 		if (hPcon != IntPtr.Zero)
 			WinPtyNative.ClosePseudoConsole(hPcon);
 
@@ -195,7 +204,6 @@ internal sealed class WindowsPtyBackend : IPtyBackend
 	public void Dispose()
 	{
 		if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-		_log?.LogDebug($"WindowsPtyBackend.Dispose: reaping pid={_processId}", "PTY");
 
 		// In case Dispose was reached without BeginShutdown.
 		BeginShutdown();

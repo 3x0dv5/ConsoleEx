@@ -161,6 +161,13 @@ namespace SharpConsoleUI.Windows
 		}
 
 		/// <summary>
+		/// The control a left press is about to reach, while open portals are being told it landed outside
+		/// them; null at any other time. The owner of a portal needs it to tell a press on itself, which
+		/// closes what it opened, from a press elsewhere.
+		/// </summary>
+		internal IWindowControl? LeftPressTarget { get; private set; }
+
+		/// <summary>
 		/// Handles mouse events for this window and propagates them to controls
 		/// </summary>
 		/// <param name="args">Mouse event arguments with window-relative coordinates</param>
@@ -344,6 +351,7 @@ namespace SharpConsoleUI.Windows
 								: null;
 
 						// === DISMISS PORTALS ON OUTSIDE CLICK ===
+						LeftPressTarget = args.HasFlag(MouseFlags.Button1Pressed) ? targetControl : null;
 						DismissOutsideClickPortals(args);
 
 						// === EXISTING: NON-SCROLL EVENTS (clicks, etc.) ===
@@ -360,6 +368,22 @@ namespace SharpConsoleUI.Windows
 						{
 							_window.SelectionManager.ClearSelection();
 						}
+
+						// A press outside every open window portal dismisses them, BEFORE the event is
+						// routed. Dismissal used to ride on UnhandledMouseClick, which by definition only
+						// fires when nothing handled the click - so an open menu closed when the strip's
+						// own whitespace was clicked and stayed open when the click landed on a button, an
+						// editor or a tree, because those consume the event and return first.
+						//
+						// Outside-press-dismisses is the behaviour of every menu, so it belongs here rather
+						// than in whatever control happened to be hit. The click still reaches its target:
+						// this only notifies the portal owner, it does not consume the frame.
+						if (args.HasAnyFlag(MouseFlags.Button1Pressed, MouseFlags.Button3Pressed)
+							&& !IsPositionInsideAnyPortal(args))
+						{
+							DismissPortalOwnersOnOutsideClick(args);
+						}
+						LeftPressTarget = null;
 
 						// Centralized focus handling on click (left-click and right-click)
 						if (args.HasAnyFlag(MouseFlags.Button1Pressed, MouseFlags.Button1Clicked,
@@ -456,6 +480,33 @@ namespace SharpConsoleUI.Windows
 		/// Used so that clicking inside an overlay (e.g. a context menu acting on the current text
 		/// selection) does not trigger the window-level clear-selection-on-press.
 		/// </summary>
+		/// <summary>
+		/// Tells every control that owns an open window portal that a press landed outside all of
+		/// them, so it can close.
+		/// </summary>
+		/// <remarks>
+		/// Routed through <see cref="Window.RaiseUnhandledMouseClick"/>, which is the event menus
+		/// already listen on; what changed is WHEN it fires. It previously fired only after routing
+		/// found nobody to take the click, which made dismissal depend on what happened to be under
+		/// the cursor. The event does not consume the frame, so the click still reaches its target:
+		/// clicking a button both closes the menu and presses the button, which is what a user
+		/// expects from a menu that is merely in the way.
+		/// </remarks>
+		private void DismissPortalOwnersOnOutsideClick(MouseEventArgs args)
+		{
+			var root = _window.RootLayoutNode;
+			if (root == null) return;
+
+			bool anyPortal = false;
+			root.Visit(node =>
+			{
+				if (node.PortalChildren.Count > 0) anyPortal = true;
+			});
+			if (!anyPortal) return;
+
+			_window.RaiseUnhandledMouseClick(args);
+		}
+
 		private bool IsPositionInsideAnyPortal(MouseEventArgs args)
 		{
 			var root = _window.RootLayoutNode;
@@ -744,10 +795,15 @@ namespace SharpConsoleUI.Windows
 					{
 						// Let the control handle Tab if it opts in via WantsTabKey
 						if (activeInteractiveContent is Controls.IInteractiveControl tabControl
-							&& tabControl.WantsTabKey
-							&& tabControl.ProcessKey(key))
+							&& tabControl.WantsTabKey)
 						{
-							return true; // Control consumed Tab
+							var before = _window.FocusManager.FocusedControl;
+							if (tabControl.ProcessKey(key))
+							{
+								// Control consumed Tab, perhaps to move the focus among its own children
+								if (!ReferenceEquals(before, _window.FocusManager.FocusedControl)) RevealFocusedControl();
+								return true;
+							}
 						}
 
 						// Control didn't want/consume Tab — route to focus traversal
@@ -757,6 +813,7 @@ namespace SharpConsoleUI.Windows
 							_window.FocusManager.SetFocus(legacyFocused, Controls.FocusReason.Programmatic);
 						}
 						_window.FocusManager.MoveFocus(backward: key.Modifiers.HasFlag(ConsoleModifiers.Shift));
+						RevealFocusedControl();
 						return true;
 					}
 
@@ -767,11 +824,19 @@ namespace SharpConsoleUI.Windows
 					if (!contentKeyHandled && activeInteractiveContent is IWindowControl leafWc)
 					{
 						IWindowControl? ancestor = Core.FocusManager.ResolveParentWindowControl(leafWc);
-						while (ancestor != null && !contentKeyHandled)
+						_window.IsBubblingKey = true;
+						try
 						{
-							if (ancestor is Controls.IInteractiveControl parentIc && parentIc.IsEnabled)
-								contentKeyHandled = parentIc.ProcessKey(key);
-							ancestor = Core.FocusManager.ResolveParentWindowControl(ancestor);
+							while (ancestor != null && !contentKeyHandled)
+							{
+								if (ancestor is Controls.IInteractiveControl parentIc && parentIc.IsEnabled)
+									contentKeyHandled = parentIc.ProcessKey(key);
+								ancestor = Core.FocusManager.ResolveParentWindowControl(ancestor);
+							}
+						}
+						finally
+						{
+							_window.IsBubblingKey = false;
 						}
 					}
 				}
@@ -797,7 +862,6 @@ namespace SharpConsoleUI.Windows
 						// Escape unfocuses the current control (for regular controls, not inside ScrollablePanel
 						// which handles Escape internally via ProcessKey returning contentKeyHandled=true)
 						var currentFocused = _window.FocusManager.FocusedControl;
-						_window._windowSystem?.LogService?.LogTrace($"WindowEventDispatcher: Escape → unfocusing {currentFocused?.GetType().Name}", "Focus");
 						// Save before ClearFocus so Tab after Escape can restore
 						_escapedFromControl = currentFocused as Controls.IInteractiveControl;
 						_window.FocusManager.SetFocus(null, Controls.FocusReason.Programmatic);
@@ -809,28 +873,14 @@ namespace SharpConsoleUI.Windows
 						{
 							case ConsoleKey.UpArrow:
 								if (key.Modifiers != ConsoleModifiers.None) break;
-								if (_window._renderer != null)
-								{
-									_window._renderer.ScrollBy(-1);
-								}
-								else
-								{
-									_window._scrollOffset = Math.Max(0, _window._scrollOffset - 1);
-								}
+								_window._renderer?.ScrollBy(-1);
 								_window.Invalidate(Invalidation.Relayout);
 								windowHandled = true;
 								break;
 
 							case ConsoleKey.DownArrow:
 								if (key.Modifiers != ConsoleModifiers.None) break;
-								if (_window._renderer != null)
-								{
-									_window._renderer.ScrollBy(1);
-								}
-								else
-								{
-									_window._scrollOffset = Math.Min(_window.ContentLineCount - (_window.ContentHeight - _window._topStickyHeight), _window._scrollOffset + 1);
-								}
+								_window._renderer?.ScrollBy(1);
 								_window.Invalidate(Invalidation.Relayout);
 								windowHandled = true;
 								break;
@@ -966,84 +1016,60 @@ namespace SharpConsoleUI.Windows
 					var restoreTarget = _escapedFromControl;
 					_escapedFromControl = null;
 
-					_window._windowSystem?.LogService?.LogTrace($"SwitchFocus: restoring escaped control {restoreTarget.GetType().Name}", "Focus");
-
 					_window.FocusManager.SetFocus(restoreTarget as Controls.IFocusableControl, Controls.FocusReason.Keyboard);
-					BringIntoFocus(restoreTarget as IWindowControl);
+					RevealFocusedControl();
 					return;
 				}
 
 				_window.FocusManager.MoveFocus(backward);
+				RevealFocusedControl();
 			}
 		}
 
 		/// <summary>
-		/// Brings the focused control into view by adjusting scroll position.
-		/// Also walks up the container chain to scroll any IScrollableContainer parents.
+		/// Scrolls the window as little as it takes to show the focused control. The scrolling containers
+		/// between the two have already done their part when it took the focus.
 		/// </summary>
-		internal void BringIntoFocus(IWindowControl? focusedContent)
+		/// <remarks>
+		/// For focus the user moves with the keyboard. A window does not scroll because the application
+		/// focused something, or because a control was added to it.
+		/// </remarks>
+		private void RevealFocusedControl()
 		{
-			// Ensure the focused content is within the visible window
+			if (_window.FocusManager.FocusedControl is not IWindowControl focused) return;
 
-			if (focusedContent != null)
-			{
-				var bounds = _window._layoutManager.GetOrCreateControlBounds(focusedContent);
-				var controlBounds = bounds.ControlContentBounds;
+			// Taking the focus can change a control's size, and its containers may just have scrolled.
+			_window.EnsureContentReady();
+			var node = _window._layoutManager.ResolveLaidOutNode(focused);
+			if (node == null) return;
+			Reveal(node, node.AbsoluteBounds);
 
-				int contentTop = controlBounds.Y;
-				int contentHeight = controlBounds.Height;
-				int contentBottom = contentTop + contentHeight;
+			// A container that paints its own children has the only node there is. Its bounds are enough
+			// unless it is taller than the window; then the child's own place, known once painted, decides.
+			if (ReferenceEquals(node.Control, focused)) return;
+			_window.EnsureContentReady();
+			var bounds = new LayoutRect(focused.ActualX, focused.ActualY, focused.ActualWidth, focused.ActualHeight);
+			if (bounds.Height > 0 && bounds.Y >= node.AbsoluteBounds.Y && bounds.Bottom <= node.AbsoluteBounds.Bottom)
+				Reveal(node, bounds);
+		}
 
-				if (focusedContent.StickyPosition == StickyPosition.None)
-				{
-					// Calculate the visible region boundaries
-					int visibleTop = _window._scrollOffset + _window._topStickyHeight;
-					int visibleBottom = _window._scrollOffset + (_window.ContentHeight - _window._bottomStickyHeight);
+		/// <summary>Scrolls the window to show a rectangle that lies within a node.</summary>
+		private void Reveal(LayoutNode node, LayoutRect target)
+		{
+			// The child of the root this is in is what scrolls. A docked control is a child of the root
+			// itself: it is always in view.
+			var body = node;
+			while (body.Parent?.Parent != null) body = body.Parent;
+			if (ReferenceEquals(body, node)) return;
 
-					int visibleHeight = _window.ContentHeight - _window._topStickyHeight - _window._bottomStickyHeight;
-					bool intersects = contentTop < visibleBottom && contentBottom > visibleTop;
+			var viewport = body.AbsoluteBounds;
+			int above = target.Y - viewport.Y;
+			int below = target.Bottom - viewport.Bottom;
 
-					// A focused region taller than the visible window that already overlaps it is maximally
-					// visible; aligning to its top would push the focused element off-screen. Its own content
-					// / inner viewport reveals what's focused inside it. (#67 — window-level twin of the
-					// ScrollRangeIntoView guard.)
-					if (!(contentHeight >= visibleHeight && intersects))
-					{
-						if (contentTop < visibleTop)
-						{
-							// Ensure we never set a negative scroll offset
-							_window._scrollOffset = Math.Max(0, contentTop - _window._topStickyHeight);
-						}
-						else if (contentBottom > visibleBottom)
-						{
-							// Calculate how much we need to scroll to show the bottom of the content
-							int newOffset = contentBottom - (_window.ContentHeight - _window._bottomStickyHeight);
+			// Something taller than the viewport that already fills it shows as much as it can (#67).
+			if (above <= 0 && below >= 0) return;
 
-							// Ensure we don't scroll beyond the maximum available content
-							int maxOffset = Math.Max(0, _window.ContentLineCount - (_window.ContentHeight - _window._topStickyHeight));
-							_window._scrollOffset = Math.Min(newOffset, maxOffset);
-						}
-					}
-				}
-
-				// Walk up container chain to scroll nested IScrollableContainer parents
-				var current = focusedContent;
-				while (current != null)
-				{
-					if (current.Container is Controls.IScrollableContainer scrollable)
-					{
-						// Reveal the focused leaf's own row rather than the whole (possibly tall)
-						// intermediate container. The overload covers both shapes: the leaf BEING the
-						// direct child degrades to revealing that child, and an unreadable topology
-						// falls back to the same - keeping the tall-child guard active (#67).
-						Helpers.FocusScrollHelper.RevealNestedTarget(scrollable, current, focusedContent);
-					}
-					current = current.Container as IWindowControl;
-				}
-			}
-
-			// Invalidate the window to update the display
-			_window.Invalidate(Invalidation.Relayout);
+			_window.ScrollBy(above < 0 ? above : Math.Clamp(below, 0, above));
 		}
 	}
 }

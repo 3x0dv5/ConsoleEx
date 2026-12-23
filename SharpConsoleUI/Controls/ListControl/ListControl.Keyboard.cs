@@ -26,7 +26,7 @@ namespace SharpConsoleUI.Controls
 				switch (key.Key)
 				{
 					case ConsoleKey.DownArrow:
-						if (scrollOffset < _items.Count - (_calculatedMaxVisibleItems ?? _maxVisibleItems ?? 10))
+						if (scrollOffset < MaxScrollOffset())
 						{
 							SetScrollOffset(scrollOffset + 1);
 							Invalidate(Invalidation.Relayout);
@@ -44,10 +44,9 @@ namespace SharpConsoleUI.Controls
 						return false;
 
 					case ConsoleKey.PageDown:
-						int pageSize = _calculatedMaxVisibleItems ?? _maxVisibleItems ?? 10;
-						if (scrollOffset < _items.Count - pageSize)
+						if (scrollOffset < MaxScrollOffset())
 						{
-							SetScrollOffset(Math.Min(_items.Count - pageSize, scrollOffset + pageSize));
+							SetScrollOffset(scrollOffset + GetEffectiveVisibleItems());
 							Invalidate(Invalidation.Relayout);
 							return true;
 						}
@@ -56,7 +55,7 @@ namespace SharpConsoleUI.Controls
 					case ConsoleKey.PageUp:
 						if (scrollOffset > 0)
 						{
-							SetScrollOffset(Math.Max(0, scrollOffset - (_calculatedMaxVisibleItems ?? _maxVisibleItems ?? 10)));
+							SetScrollOffset(Math.Max(0, scrollOffset - GetEffectiveVisibleItems()));
 							Invalidate(Invalidation.Relayout);
 							return true;
 						}
@@ -72,10 +71,10 @@ namespace SharpConsoleUI.Controls
 						return false;
 
 					case ConsoleKey.End:
-						int availableItems = _items.Count - (_calculatedMaxVisibleItems ?? _maxVisibleItems ?? 10);
-						if (scrollOffset < availableItems && availableItems > 0)
+						int lastPage = MaxScrollOffset();
+						if (scrollOffset < lastPage)
 						{
-							SetScrollOffset(availableItems);
+							SetScrollOffset(lastPage);
 							Invalidate(Invalidation.Relayout);
 							return true;
 						}
@@ -112,7 +111,7 @@ namespace SharpConsoleUI.Controls
 					{
 						var item = _items[_selectedIndex];
 						if (item.IsEnabled)
-							ItemActivated?.Invoke(this, item);
+							RaiseItemActivated(item);
 						return true;
 					}
 					else if (_items.Count > 0)
@@ -127,7 +126,7 @@ namespace SharpConsoleUI.Controls
 					if (_selectedIndex >= 0 && _selectedIndex < _items.Count && _items[_selectedIndex].IsEnabled)
 					{
 						_items[_selectedIndex].IsChecked = !_items[_selectedIndex].IsChecked;
-						CheckedItemsChanged?.Invoke(this, EventArgs.Empty);
+						RaiseCheckedItemsChanged();
 						Invalidate(Invalidation.Relayout);
 						return true;
 					}
@@ -155,7 +154,7 @@ namespace SharpConsoleUI.Controls
 					if (_hoveredIndex != -1) { _hoveredIndex = -1; ItemHovered?.Invoke(this, -1); }
 					if (_selectedIndex > 0)
 					{
-						SelectedIndex = Math.Max(0, _selectedIndex - (_calculatedMaxVisibleItems ?? _maxVisibleItems ?? 1));
+						SelectedIndex = Math.Max(0, _selectedIndex - GetEffectiveVisibleItems());
 						return true;
 					}
 					return false;
@@ -164,7 +163,7 @@ namespace SharpConsoleUI.Controls
 					if (_hoveredIndex != -1) { _hoveredIndex = -1; ItemHovered?.Invoke(this, -1); }
 					if (_selectedIndex < _items.Count - 1)
 					{
-						SelectedIndex = Math.Min(_items.Count - 1, _selectedIndex + (_calculatedMaxVisibleItems ?? _maxVisibleItems ?? 1));
+						SelectedIndex = Math.Min(_items.Count - 1, _selectedIndex + GetEffectiveVisibleItems());
 						return true;
 					}
 					return false;

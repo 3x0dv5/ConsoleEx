@@ -41,7 +41,7 @@ public partial class TableControl
 		get => _scrollOffset;
 		set
 		{
-			int maxOffset = Math.Max(0, RowCount - GetVisibleRowCount());
+			int maxOffset = MaxScrollOffset();
 			int clamped = Math.Clamp(value, 0, maxOffset);
 			if (clamped != _scrollOffset)
 			{
@@ -126,6 +126,14 @@ public partial class TableControl
 	/// </summary>
 	public int GetVisibleRowCount()
 	{
+		// A wrapping column makes this a walk rather than a division: rows differ in height, so
+		// how many fit depends on WHICH rows, starting from the current scroll offset.
+		if (HasWrappingColumns)
+		{
+			int lines = AvailableDataLines();
+			return lines <= 0 ? 1 : CountVisibleRowsFrom(_scrollOffset, lines);
+		}
+
 		// Use actual rendered height if available (set during PaintDOM)
 		if (ActualHeight > 0)
 			return CalculateVisibleRowsFromHeight(ActualHeight);
@@ -141,6 +149,71 @@ public partial class TableControl
 
 		// No height constraint - all rows are visible (no scrollbar needed)
 		return RowCount;
+	}
+
+	/// <summary>
+	/// The lines left for data rows after the title, borders, header, scrollbar and filter bar,
+	/// at whichever height this control currently knows about.
+	/// </summary>
+	/// <remarks>
+	/// The chrome subtraction is the half of CalculateVisibleRowsFromHeight that does not assume
+	/// a uniform row height, so the wrapping path reuses it rather than keeping a second copy
+	/// that would drift the first time a piece of chrome changed.
+	/// </remarks>
+	private int AvailableDataLines()
+	{
+		int totalHeight =
+			ActualHeight > 0 ? ActualHeight
+			: Height ?? Container?.GetVisibleHeightForControl(this) ?? 0;
+
+		return totalHeight <= 0 ? 0 : Math.Max(0, totalHeight - ChromeHeight());
+	}
+
+	/// <summary>Lines this table spends on everything that is not a data row.</summary>
+	private int ChromeHeight()
+	{
+		int usedHeight = 0;
+		bool hasBorder = _borderStyle != BorderStyle.None;
+
+		usedHeight += Margin.Top + Margin.Bottom;
+		if (!string.IsNullOrEmpty(_title)) usedHeight++;
+		if (hasBorder) usedHeight++;                        // top border
+		if (_showHeader) usedHeight++;
+		if (_showHeader && hasBorder) usedHeight++;         // header separator
+		if (hasBorder) usedHeight++;                        // bottom border
+		if (ShouldShowHorizontalScrollbar()) usedHeight++;
+		if (_filteringEnabled && !_readOnly && hasBorder) usedHeight += 2;
+
+		return usedHeight;
+	}
+
+	/// <summary>
+	/// How many rows starting at <paramref name="firstRow"/> fit in <paramref name="availableLines"/>,
+	/// counting each row's real height.
+	/// </summary>
+	/// <remarks>
+	/// Always at least 1. A row taller than the whole viewport cannot fit, but reporting 0 rows
+	/// visible would leave nothing to draw, nothing to select and no way to scroll off it; one
+	/// partly shown row is the honest answer and the only usable one.
+	/// </remarks>
+	internal int CountVisibleRowsFrom(int firstRow, int availableLines)
+	{
+		int rowCount = RowCount;
+		if (rowCount == 0) return 0;
+
+		int used = 0;
+		int rows = 0;
+		bool separators = _showRowSeparators && _borderStyle != BorderStyle.None;
+
+		for (int r = Math.Max(0, firstRow); r < rowCount; r++)
+		{
+			int h = GetRowHeight(r) + (separators ? 1 : 0);
+			if (used + h > availableLines) break;
+			used += h;
+			rows++;
+		}
+
+		return Math.Max(1, rows);
 	}
 
 	private int CalculateVisibleRowsFromHeight(int totalHeight)
@@ -173,6 +246,48 @@ public partial class TableControl
 	}
 
 	/// <summary>
+	/// The scroll offset that puts a row last on screen, with as much above it as there is room for.
+	/// </summary>
+	/// <remarks>
+	/// With rows of different heights, "the row minus a row count" can land anywhere, so this walks back
+	/// from the row, taking rows while they fit. A row taller than the viewport takes the offset to itself
+	/// and no further, which shows its first lines rather than scrolling past it.
+	/// </remarks>
+	private int FirstRowShowingInFull(int row)
+	{
+		int lines = AvailableDataLines();
+		int used = 0;
+		int offset = row;
+		bool separators = _showRowSeparators && _borderStyle != BorderStyle.None;
+
+		for (int r = row; r >= 0; r--)
+		{
+			int h = GetRowHeight(r) + (separators ? 1 : 0);
+			if (r < row && used + h > lines) break;
+			used += h;
+			offset = r;
+		}
+
+		return offset;
+	}
+
+	/// <summary>Brings the scroll back in range. At the top there is nothing to measure for.</summary>
+	private void ClampScrollOffset()
+	{
+		if (_scrollOffset != 0) _scrollOffset = Math.Clamp(_scrollOffset, 0, MaxScrollOffset());
+	}
+
+	/// <summary>The furthest the rows scroll: where the last one is fully shown.</summary>
+	private int MaxScrollOffset()
+	{
+		int byCount = Math.Max(0, RowCount - GetVisibleRowCount());
+
+		// How many rows fit depends on which rows they are once they differ in height, so the count at the
+		// current offset says nothing about the end.
+		return byCount == 0 || !HasWrappingColumns ? byCount : FirstRowShowingInFull(RowCount - 1);
+	}
+
+	/// <summary>
 	/// Ensures the selected row is visible by adjusting scroll offset.
 	/// </summary>
 	internal void EnsureSelectedRowVisible()
@@ -188,15 +303,21 @@ public partial class TableControl
 		}
 		else if (_selectedRowIndex >= _scrollOffset + visibleRows)
 		{
-			_scrollOffset = _selectedRowIndex - visibleRows + 1;
+			if (HasWrappingColumns)
+			{
+				_scrollOffset = FirstRowShowingInFull(_selectedRowIndex);
+			}
+			else
+			{
+				_scrollOffset = _selectedRowIndex - visibleRows + 1;
+			}
 		}
 
 		if (_scrollOffset != oldOffset)
 			_hoveredRowIndex = -1;
 
 		// Clamp
-		int maxOffset = Math.Max(0, RowCount - visibleRows);
-		_scrollOffset = Math.Clamp(_scrollOffset, 0, maxOffset);
+		ClampScrollOffset();
 	}
 
 	/// <summary>
@@ -215,10 +336,31 @@ public partial class TableControl
 	/// <summary>
 	/// Whether the horizontal scrollbar should be shown based on current state.
 	/// </summary>
-	internal bool ShouldShowHorizontalScrollbar()
+	/// <remarks>
+	/// Under <see cref="ScrollbarVisibility.Auto"/> only a paint knows the column widths, so this answers
+	/// what the last paint drew. Measuring, row counting and hit testing then agree with the screen.
+	/// </remarks>
+	internal bool ShouldShowHorizontalScrollbar() => _horizontalScrollbarVisibility switch
 	{
-		// Will be determined during rendering based on total column width vs viewport
-		return _horizontalScrollbarVisibility == ScrollbarVisibility.Always;
+		ScrollbarVisibility.Always => true,
+		ScrollbarVisibility.Never => false,
+		_ => _autoHorizontalScrollbarShown
+	};
+
+	/// <summary>Whether the last paint found the columns wider than the table.</summary>
+	private bool _autoHorizontalScrollbarShown;
+
+	/// <summary>
+	/// Records whether this paint shows the horizontal scrollbar. Its row was not reserved when the rows
+	/// were counted, so a bar that has just appeared needs one more layout. A bar that goes away does not
+	/// ask for one: the two must not be able to alternate forever.
+	/// </summary>
+	private void RecordHorizontalScrollbar(bool shown)
+	{
+		if (_autoHorizontalScrollbarShown == shown) return;
+		_autoHorizontalScrollbarShown = shown;
+		if (shown && _horizontalScrollbarVisibility == ScrollbarVisibility.Auto)
+			Invalidate(Invalidation.Relayout);
 	}
 
 	/// <summary>
@@ -295,11 +437,11 @@ public partial class TableControl
 	/// original asymmetry (the horizontal thumb's minimum has always been the engine default of 1).
 	/// </summary>
 	private ScrollbarMetrics VerticalScrollbarMetrics(int contentAreaHeight) =>
-		new(contentAreaHeight, RowCount, GetVisibleRowCount(), _scrollOffset, _minScrollbarThumbSize);
+		new(contentAreaHeight, RowCount, RowCount - MaxScrollOffset(), _scrollOffset, _minScrollbarThumbSize);
 
 	/// <summary>The shared engine's view of the horizontal scrollbar's geometry inputs.</summary>
 	private ScrollbarMetrics HorizontalScrollbarMetrics(int contentAreaWidth, int totalColumnsWidth) =>
-		new(contentAreaWidth, totalColumnsWidth, contentAreaWidth, _horizontalScrollOffset);
+		new(contentAreaWidth, totalColumnsWidth, contentAreaWidth + (_borderStyle != BorderStyle.None ? 2 : 0), _horizontalScrollOffset);
 
 	/// <summary>
 	/// Calculates the vertical scrollbar geometry (relative to content area).

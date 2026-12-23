@@ -59,7 +59,6 @@ namespace SharpConsoleUI.Windows
 			if (control == null)
 				throw new ArgumentNullException(nameof(control));
 
-			_logService?.LogDebug($"Control added to window '{_getWindowTitle()}': {control.GetType().Name}", "Window");
 
 			control.Container = container;
 			controls.Add(control);
@@ -90,7 +89,6 @@ namespace SharpConsoleUI.Windows
 			if (control == null)
 				throw new ArgumentNullException(nameof(control));
 
-			_logService?.LogDebug($"Control inserted into window '{_getWindowTitle()}' at index {index}: {control.GetType().Name}", "Window");
 
 			control.Container = container;
 			controls.Insert(index, control);
@@ -99,6 +97,21 @@ namespace SharpConsoleUI.Windows
 			{
 				interactiveControls.Add(interactiveControl);
 			}
+
+			_invalidateLayoutCallback();
+			_invalidateCallback();
+		}
+
+		/// <summary>
+		/// Moves a control the list already holds, without detaching or disposing anything.
+		/// </summary>
+		/// <param name="controls">The control list to reorder</param>
+		/// <param name="control">The control to move</param>
+		/// <param name="before">The control it should precede, or null to move it to the end</param>
+		internal void MoveControl(List<IWindowControl> controls, IWindowControl control, IWindowControl? before)
+		{
+			controls.Remove(control);
+			controls.Insert(before == null ? controls.Count : controls.IndexOf(before), control);
 
 			_invalidateLayoutCallback();
 			_invalidateCallback();
@@ -121,7 +134,6 @@ namespace SharpConsoleUI.Windows
 
 			if (controls.Remove(control))
 			{
-				_logService?.LogDebug($"Control removed from window '{_getWindowTitle()}': {control.GetType().Name}", "Window");
 
 				if (control is IInteractiveControl interactiveControl)
 				{

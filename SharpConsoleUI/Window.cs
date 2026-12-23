@@ -182,9 +182,6 @@ namespace SharpConsoleUI
 		internal int _bottomStickyHeight;
 		private List<string> _bottomStickyLines = new List<string>();
 
-		// Track control positions within scrollable content (startLine, lineCount)
-		private readonly Dictionary<IWindowControl, (int StartLine, int LineCount)> _controlPositions = new();
-
 		/// <summary>
 		/// Gets the number of content lines from the buffer (used for scroll calculations).
 		/// </summary>
@@ -203,7 +200,6 @@ namespace SharpConsoleUI
 		private int? _minimumHeight = Configuration.ControlDefaults.DefaultWindowMinimumHeight;
 		private int? _minimumWidth = Configuration.ControlDefaults.DefaultWindowMinimumWidth;
 		private bool _isModal = false;
-		internal int _scrollOffset;
 		private WindowState _state;
 
 		/// <summary>
@@ -381,7 +377,7 @@ namespace SharpConsoleUI
 
 				var previous = SynchronizationContext.Current;
 				SynchronizationContext.SetSynchronizationContext(
-					new Core.ConsoleUISynchronizationContext(system.EnqueueOnUIThread, () => system.IsOnUIThread));
+					new Core.ConsoleUISynchronizationContext(system.EnqueueOnUIThread, () => system.IsOnUIThread, () => system.LoopHasEnded));
 				try
 				{
 					_windowTask = RunWindowThreadAsync(windowThreadMethod, token);
@@ -658,6 +654,7 @@ namespace SharpConsoleUI
 				if (_showCloseButton != value)
 				{
 					_showCloseButton = value;
+					InvalidateBorderCache();
 					Invalidate(Invalidation.Repaint);
 				}
 			}
@@ -796,6 +793,9 @@ namespace SharpConsoleUI
 		/// </summary>
 		public FrameWork PendingWork => (FrameWork)Volatile.Read(ref _pendingWork);
 
+		/// <summary>True while an unhandled key is being offered to the focused control's containers.</summary>
+		internal bool IsBubblingKey { get; set; }
+
 		/// <summary>
 		/// The number of invalidation requests that folded into the most recently consumed frame (the
 		/// coalescing metric, §5). A high value with a <see cref="FrameWork.Repaint"/> frame is cheap coalesced
@@ -927,13 +927,11 @@ namespace SharpConsoleUI
 		/// </summary>
 		public int ScrollOffset
 		{
-			get => _renderer?.ScrollOffset ?? _scrollOffset;
+			get => _renderer?.ScrollOffset ?? 0;
 			set
 			{
 				if (_renderer != null)
 					_renderer.ScrollOffset = value;
-				else
-					_scrollOffset = value;
 			}
 		}
 
@@ -1072,7 +1070,7 @@ namespace SharpConsoleUI
 				int oldWidth = Width, oldHeight = Height;
 				int oldLeft = Left, oldTop = Top;
 
-				var r = _windowSystem.WindowPlacementService.Resolve(p);
+				var r = _windowSystem.WindowPlacementService.ResolveDesktopBounds(p);
 				SetSize(r.Width, r.Height);
 				SetPosition(new Point(r.X, r.Y));
 
@@ -1255,6 +1253,7 @@ namespace SharpConsoleUI
 				if (_showTitle != value)
 				{
 					_showTitle = value;
+					InvalidateBorderCache();
 					Invalidate(Invalidation.Repaint);
 				}
 			}

@@ -334,12 +334,18 @@ namespace SharpConsoleUI.Controls
 			if (_isExpanded == value)
 				return; // guard: no redundant event / invalidation (CLAUDE.md rule #5)
 
+			if (!value)
+				foreach (var child in ContentsSnapshot())
+					this.ReleaseFocusFrom(child);
+
 			_isExpanded = value;
 			// Body show/hide is handled by the layout (CollapsibleLayout gates on IsExpanded), so we no
 			// longer mutate each child's Visible — that clobbered a caller's explicit visibility (#53).
 
 			if (_animationMode == CollapsibleAnimationMode.Height)
-				StartHeightAnimation(); // Task 7 fills this in; instant fallback until then
+				StartHeightAnimation();
+			else
+				StopHeightAnimation();
 
 			(this as IWindowControl).GetParentWindow()?.ForceRebuildLayout();
 			Invalidate(Invalidation.Relayout);
@@ -498,6 +504,7 @@ namespace SharpConsoleUI.Controls
 			{
 				removed = _children.Remove(control);
 			}
+			if (removed) this.ReleaseFocusFrom(control);
 
 			if (removed)
 			{
@@ -521,6 +528,7 @@ namespace SharpConsoleUI.Controls
 
 			foreach (var child in snapshot)
 			{
+				this.ReleaseFocusFrom(child);
 				child.Container = null;
 				child.Dispose();
 			}
@@ -530,6 +538,15 @@ namespace SharpConsoleUI.Controls
 		}
 
 		#endregion
+
+		/// <inheritdoc/>
+		protected override void OnDisposing()
+		{
+			StopHeightAnimation();
+			foreach (var child in ContentsSnapshot())
+				child.Dispose();
+			base.OnDisposing();
+		}
 
 		#region IInteractiveControl Implementation
 
@@ -753,7 +770,7 @@ namespace SharpConsoleUI.Controls
 			int top = bounds.Y + Margin.Top;
 			int width = Math.Max(2, bounds.Width - Margin.Left - Margin.Right);
 
-			if (!_isExpanded)
+			if (!ShowsBody)
 			{
 				// Collapsed footprint: a flat titled rule (horizontal ends, no corners).
 				PanelBorderRenderer.DrawTitledRule(buffer, x, top, width, clipRect, box, border, bg,
@@ -802,16 +819,28 @@ namespace SharpConsoleUI.Controls
 		private IInteractiveControl? FindFocusedChild()
 		{
 			var focusManager = (this as IWindowControl).GetParentWindow()?.FocusManager;
+			if (focusManager == null) return null;
+
+			// The focus path, so a child that CONTAINS the focus is found as well as one that
+			// IS the focus. A field in a settings form is a control in a grid cell, and a grid
+			// is a transparent focus scope that never holds focus itself, so asking each child
+			// "are you focused?" finds nothing and the panel reports no cursor while the field
+			// still takes keys. GridControl and ScrollablePanelControl resolve their own focused
+			// child the same way.
+			var focused = focusManager.FocusedControl;
+			if (focused == null) return null;
+			var focusPath = focusManager.FocusPath;
+
 			List<IWindowControl> snapshot;
 			lock (_childrenLock) { snapshot = new List<IWindowControl>(_children); }
 			foreach (var content in snapshot)
 			{
-				if (content is IInteractiveControl ic
-					&& content is IFocusableControl fc
-					&& (focusManager?.IsFocused(fc) ?? false))
-				{
-					return ic;
-				}
+				if (ReferenceEquals(content, focused))
+					return content as IInteractiveControl;
+
+				// content is an ancestor of the focused control.
+				if (focusPath.Contains(content, ReferenceEqualityComparer.Instance))
+					return content as IInteractiveControl;
 			}
 			return null;
 		}
