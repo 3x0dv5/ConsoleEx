@@ -144,6 +144,12 @@ namespace SharpConsoleUI.Drivers
 		/// <summary>The raw tty reader, so Stop can end its auto-repeat.</summary>
 		private Input.UnixStdinReader? _unixReader;
 		private CancellationTokenSource? _rawInputCts;
+
+		/// <summary>The task running the raw tty reader, so Stop can wait for it to leave the terminal.</summary>
+		private Task? _inputTask;
+
+		// Longer than the reader's poll interval, and well inside the second the watchdog gives a forced exit.
+		private static readonly TimeSpan InputStopLimit = TimeSpan.FromMilliseconds(250);
 		private readonly nint _errorHandle;
 		private readonly nint _inputHandle;
 		private readonly uint _originalErrorConsoleMode;
@@ -556,19 +562,18 @@ namespace SharpConsoleUI.Drivers
 				if (ttyStream != null)
 				{
 					var parser = new AnsiInputParser { ReportsFocus = reportFocus };
-					var reader = new UnixStdinReader(ttyStream, parser);
+					var reader = new UnixStdinReader(ttyStream, parser, TerminalRawMode.WaitForInput);
 					var cts = _rawInputCts;
 
 					// Held so Stop can end the auto-repeat without waiting for the
-					// read loop to notice. Cancelling the token does NOT unblock a
-					// synchronous read on the tty, so a button held across shutdown
-					// would otherwise keep raising events on a stopped driver until
-					// the next byte happened to arrive.
+					// read loop to notice. Cancelling the token does NOT interrupt a
+					// running handler, so a button held across shutdown would otherwise
+					// keep raising events on a stopped driver until the loop left.
 					_unixReader = reader;
 
 					// Disposed when the loop ends, so the auto-repeat cannot outlive
 					// the reader that started it.
-					var inputTask = Task.Run(() =>
+					_inputTask = Task.Run(() =>
 					{
 						using (reader) reader.ReadLoop(
 						cts.Token,
@@ -593,6 +598,19 @@ namespace SharpConsoleUI.Drivers
 			var resizeTask = Task.Run(() => RunDriverLoop("Resize", ResizeLoop));
 		}
 
+		/// <summary>Waits, within a limit, for the input reader to finish.</summary>
+		/// <param name="reader">The reader task; null when no raw reader runs.</param>
+		/// <param name="limit">The longest time to wait.</param>
+		/// <remarks>Does nothing when called from the reader itself, which cannot wait for its own end.</remarks>
+		internal static void WaitForReader(Task? reader, TimeSpan limit)
+		{
+			if (reader == null || Task.CurrentId == reader.Id)
+				return;
+
+			// A reader that failed is finished too; its fault is not Stop's to report.
+			try { reader.Wait(limit); } catch (AggregateException) { }
+		}
+
 		/// <inheritdoc/>
 		public void Stop()
 		{
@@ -600,6 +618,12 @@ namespace SharpConsoleUI.Drivers
 
 			// Cancel raw input reader if active
 			try { _rawInputCts?.Cancel(); } catch { }
+
+			// Do not hand the terminal back while the reader may still take bytes from it.
+			WaitForReader(_inputTask, InputStopLimit);
+			if (_inputTask is { IsCompleted: false })
+				_consoleWindowSystem?.LogService?.LogDebug("Input reader still running after Stop", "Driver");
+			_inputTask = null;
 
 			// SequenceHelper's click/press state is process-wide. Clearing it here stops any
 			// continuous-press loop still running against this driver's callback, and prevents a
