@@ -9,7 +9,7 @@
 
 - **GUI-grade rendering engine** — DOM-based layout (Measure → Arrange → Paint), three-level dirty tracking, occlusion culling
 - **Multi-window with per-window threads** — each window updates independently without blocking others
-- **30+ built-in controls** — buttons, lists, trees, tables, text editors, dropdowns, menus, tabs, canvas, image viewer, and more
+- **47 built-in controls** — buttons, lists, trees, tables, text editors, dropdowns, menus, tabs, canvas, image viewer, and more
 - **Rich markup everywhere** — `[bold red]text[/]` with colors, styles, gradients, and decorations
 - **Embedded terminal emulator** — PTY-backed `TerminalControl` runs real shells inside your TUI
 - **Canvas drawing** — retained and immediate mode drawing with `CanvasControl`
@@ -24,6 +24,7 @@
 ```csharp
 using SharpConsoleUI;
 using SharpConsoleUI.Builders;
+using SharpConsoleUI.Controls;
 using SharpConsoleUI.Drivers;
 
 var windowSystem = new ConsoleWindowSystem(new NetConsoleDriver(RenderMode.Buffer));
@@ -50,18 +51,19 @@ windowSystem.Run();
 ```bash
 dotnet new install SharpConsoleUI.Templates
 
-dotnet new tui-app -n MyApp            # Starter app with list, button, notification
-dotnet new tui-dashboard -n MyDash     # Fullscreen dashboard with tabs and live metrics
-dotnet new tui-multiwindow -n MyApp    # Two windows with master-detail pattern
+dotnet new tui-app -n MyApp            # One full-screen window: input, list, background work
+dotnet new tui-dashboard -n MyDash     # Live zoomable chart, gauges, table, resizable panels
+dotnet new tui-multiwindow -n MyApp    # Two windows that work together
+dotnet new tui-workbench -n MyTool     # Menu, file tree, code editor, 100,000-row table, charts, log
 
 cd MyApp && dotnet run
 ```
 
-## Controls Library (30+)
+## Controls Library (47)
 
 | Category | Controls |
 |----------|----------|
-| **Text & Display** | MarkupControl, FigleControl, RuleControl, SeparatorControl, SparklineControl, BarGraphControl, LogViewerControl |
+| **Text & Display** | MarkupControl, FigletControl, RuleControl, SeparatorControl, SparklineControl, BarGraphControl, ChartControl (line, area, bar, heatmap, gauge), LogViewerControl |
 | **Input** | ButtonControl, CheckboxControl, PromptControl, DropdownControl, MultilineEditControl |
 | **Data** | ListControl, TreeControl, TableControl (virtual DataGrid with sorting/editing), HorizontalGridControl |
 | **Navigation** | MenuControl, ToolbarControl, TabControl |
@@ -73,13 +75,15 @@ cd MyApp && dotnet run
 
 ### Independent Window Threads
 
-Each window can run with its own async thread — perfect for dashboards and real-time monitoring:
+Each window can have a loop of its own, for dashboards and live data. This one runs on the UI thread, so it changes
+controls directly, and `await` keeps the screen alive:
 
 ```csharp
 var window = new WindowBuilder(windowSystem)
     .WithTitle("Live Monitor")
     .WithSize(60, 20)
-    .WithAsyncWindowThread(async (window, ct) =>
+    .AddControl(Controls.Markup().WithName("status").Build())
+    .WithWindowThreadOnUI(async (window, ct) =>
     {
         while (!ct.IsCancellationRequested)
         {
@@ -93,6 +97,26 @@ var window = new WindowBuilder(windowSystem)
         }
     })
     .Build();
+```
+
+Heavy work goes in `WithAsyncWindowThread`, which runs in the background and hands its results over with
+`windowSystem.InvokeAsync`.
+
+### Test Your UI Without a Terminal
+
+The same application runs with no terminal at all: type into it, click, resize it, and read the screen back. No
+mocks, and it works in CI.
+
+```csharp
+var driver = new HeadlessConsoleDriver(width: 60, height: 12);
+var system = new ConsoleWindowSystem(driver);
+new WindowBuilder(system).WithTitle("Greeter").Maximized().AddControl(Controls.Prompt("Name: ").Build()).BuildAndShow();
+
+using var running = system.RunInBackground();
+driver.SimulateKeyPress(new ConsoleKeyInfo('A', ConsoleKey.A, shift: true, alt: false, control: false));
+await system.WaitUntilSettledAsync();
+
+bool typed = driver.CaptureComposed()!.ToLines().Any(line => line.Contains("Name: A"));
 ```
 
 ### Canvas Drawing
@@ -116,27 +140,27 @@ canvas.Paint += (sender, e) =>
 ### Built-in State Services
 
 ```csharp
-// Notifications
+// Notifications (using SharpConsoleUI.Core)
 windowSystem.NotificationStateService.ShowNotification(
     "Success", "Done!", NotificationSeverity.Success);
 
 // Focus (per-window), modals, themes — all built-in
-window.FocusManager.FocusedControl;
-windowSystem.ModalStateService.HasModals;
-windowSystem.ThemeStateService.CurrentTheme;
+var focused = window.FocusManager.FocusedControl;
+bool modalOpen = windowSystem.ModalStateService.HasModals;
+var theme = windowSystem.ThemeStateService.CurrentTheme;
 ```
 
 ### Compositor Effects
 
 ```csharp
 // Post-processing effects (blur, fade, transitions)
-window.Renderer.PostBufferPaint += (buffer, dirty, clip) =>
+window.PostBufferPaint += (buffer, dirty, clip) =>
 {
     // Manipulate the buffer after controls render
 };
 
 // Custom backgrounds (fractals, particles)
-window.Renderer.PreBufferPaint += (buffer, dirty, clip) =>
+window.PreBufferPaint += (buffer, dirty, clip) =>
 {
     // Render before controls
 };

@@ -45,7 +45,7 @@ public sealed class InstallCommand : Command<InstallCommandSettings>
 		}
 		catch (Exception ex)
 		{
-			AnsiConsole.MarkupLine($"[red]Error:[/] {ex.Message}");
+			AnsiConsole.MarkupLineInterpolated($"[red]Error:[/] {ex.Message}");
 			return 1;
 		}
 	}
@@ -63,13 +63,16 @@ public sealed class InstallCommand : Command<InstallCommandSettings>
 		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
 		{
 			WindowsTerminal.InstallFragment(config, exePath);
-			AnsiConsole.MarkupLine("[green]Windows Terminal profile installed.[/]");
+			AnsiConsole.MarkupLine("[green]Windows Terminal profile installed.[/] Restart Windows Terminal to use it.");
 		}
 		else
 		{
-			var outputDir = Path.GetDirectoryName(exePath)!;
-			LinuxTerminal.CreateDesktopFile(config, exePath, outputDir);
-			AnsiConsole.MarkupLine("[green]Desktop file created.[/]");
+			string menu = LinuxTerminal.ApplicationsFolder;
+			string icons = Path.GetDirectoryName(exePath)!;
+			Directory.CreateDirectory(menu);
+			string icon = Path.Combine(icons, IconGenerator.IconFileName(config));
+			LinuxTerminal.CreateDesktopFile(config, exePath, menu, File.Exists(icon) ? icon : IconGenerator.GenerateIcon(config, icons));
+			AnsiConsole.MarkupLine("[green]Added to the applications menu.[/]");
 		}
 
 		return 0;
@@ -86,7 +89,10 @@ public sealed class InstallCommand : Command<InstallCommandSettings>
 		}
 		else
 		{
-			AnsiConsole.MarkupLine("[yellow]On Linux, manually remove the .desktop file from ~/.local/share/applications/[/]");
+			string entry = Path.Combine(LinuxTerminal.ApplicationsFolder, $"{assemblyName}.desktop");
+			bool installed = File.Exists(entry);
+			File.Delete(entry);
+			AnsiConsole.MarkupLine(installed ? "[green]Removed from the applications menu.[/]" : "[yellow]It was not in the applications menu.[/]");
 		}
 
 		return 0;

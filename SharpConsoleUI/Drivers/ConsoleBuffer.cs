@@ -140,7 +140,7 @@ namespace SharpConsoleUI.Drivers
 		public ConsoleBuffer(int width, int height, Configuration.ConsoleWindowSystemOptions? options = null, object? consoleLock = null)
 		{
 			if (width < 0 || height < 0)
-				throw new ArgumentOutOfRangeException(width < 0 ? nameof(width) : nameof(height), $"Console buffer dimensions must not be negative; got {width}x{height}.");
+				throw new ArgumentOutOfRangeException(width < 0 ? nameof(width) : nameof(height), $"Buffer dimensions must not be negative; got {width}x{height}.");
 
 			_width = width;
 			_height = height;
@@ -605,6 +605,10 @@ namespace SharpConsoleUI.Drivers
 			// Lock Console I/O to prevent concurrent input operations from being corrupted
 			lock (_consoleLock)
 			{
+				// Locked while this frame was waiting for its turn.
+				if (Lock)
+					return;
+
 				// Diagnostics: Begin metrics capture
 				var metrics = _diagnostics?.IsEnabled == true ? new Diagnostics.RenderingMetrics() : null;
 

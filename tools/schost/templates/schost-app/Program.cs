@@ -1,5 +1,6 @@
 using SharpConsoleUI;
 using SharpConsoleUI.Builders;
+using SharpConsoleUI.Configuration;
 using SharpConsoleUI.Controls;
 using SharpConsoleUI.Drivers;
 using SharpConsoleUI.Helpers;
@@ -16,11 +17,14 @@ internal class Program
 
         try
         {
-            var windowSystem = new ConsoleWindowSystem(
-                new NetConsoleDriver(RenderMode.Buffer));
-
-            windowSystem.PanelStateService.ShowTopPanel = false;
-            windowSystem.PanelStateService.ShowBottomPanel = false;
+            // InstallSynchronizationContext: code after an await in a handler runs on the UI thread, so it
+            // can change controls directly. In return, never block on async work with .Result or .Wait().
+            var windowSystem = new ConsoleWindowSystem(RenderMode.Buffer, ConsoleWindowSystemOptions.Create() with
+            {
+                InstallSynchronizationContext = true,
+                ShowTopPanel = false,
+                ShowBottomPanel = false
+            });
 
             CreateMainWindow(windowSystem);
 
@@ -54,12 +58,12 @@ internal class Program
             {
                 h.AddItem("Home", icon: "◈", subtitle: "Welcome and overview",
                     content: BuildHomePage);
-                h.AddItem("Settings", icon: "⚙", subtitle: "Application preferences",
+                h.AddItem("Settings", icon: "≡", subtitle: "Application preferences",
                     content: BuildSettingsPage);
             })
             .AddHeader("System", new Color(180, 140, 220), h =>
             {
-                h.AddItem("About", icon: "ℹ", subtitle: "Application information",
+                h.AddItem("About", icon: "◇", subtitle: "Application information",
                     content: BuildAboutPage);
             })
             .WithAlignment(HorizontalAlignment.Stretch)

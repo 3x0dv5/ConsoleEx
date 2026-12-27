@@ -166,6 +166,7 @@ namespace SharpConsoleUI.Drivers.Input
 		}
 
 		private const short POLLIN = 0x0001;
+		private const short POLLNVAL = 0x0020; // Same value on Linux and macOS
 
 		[DllImport("libc", SetLastError = true)]
 		private static extern int poll(ref PollFd fds, int nfds, int timeout);
@@ -195,6 +196,16 @@ namespace SharpConsoleUI.Drivers.Input
 		}
 
 		private const int EINTR = 4; // Same value on Linux and macOS
+
+		/// <summary>
+		/// Whether <see cref="WaitForInput"/> can watch stdin. macOS refuses to poll /dev/tty, and there it
+		/// would answer that input is ready when none is.
+		/// </summary>
+		public static bool CanWaitForInput()
+		{
+			var pfd = new PollFd { fd = StdinFd, events = POLLIN, revents = 0 };
+			return poll(ref pfd, 1, 0) >= 0 && (pfd.revents & POLLNVAL) == 0;
+		}
 
 		/// <summary>
 		/// Waits until a read on stdin will not block, or until the timeout elapses, without consuming any byte.
@@ -535,43 +546,31 @@ namespace SharpConsoleUI.Drivers.Input
 			ulong __x2, ulong __x3, ulong __x4, ulong __x5, ulong __x6, ulong __x7,
 			out WinSize winSize);
 
-		internal const int DefaultWindowWidth = 80;
-		internal const int DefaultWindowHeight = 24;
-
-		/// <summary>Clamps a reported console size to a usable one. Pure: no logging, no state.</summary>
-		/// <returns>The size to use, and whether a default was substituted for a non-positive dimension.</returns>
-		internal static (int Width, int Height, bool Substituted) ClampWindowSize(int width, int height)
+		/// <summary>
+		/// Replaces a dimension the terminal does not know with a fallback. A terminal without a size, such
+		/// as a serial line, reports 0. Without a terminal the size comes from terminfo, which gives -1 for
+		/// what the entry of TERM leaves out.
+		/// </summary>
+		/// <param name="width">The reported width in columns.</param>
+		/// <param name="height">The reported height in rows.</param>
+		/// <returns>A size with both dimensions positive, and whether a fallback stands in for one.</returns>
+		internal static (int Width, int Height, bool Substituted) UsableWindowSize(int width, int height)
 		{
-			var w = width > 0 ? width : DefaultWindowWidth;
-			var h = height > 0 ? height : DefaultWindowHeight;
-			return (w, h, w != width || h != height);
-		}
-
-		/// <summary>Reads Console.WindowWidth/Height, surviving a detached console, and clamps the result.</summary>
-		internal static (int Width, int Height, bool Substituted) ReadConsoleSizeGuarded()
-		{
-			try
-			{
-				return ClampWindowSize(Console.WindowWidth, Console.WindowHeight);
-			}
-			catch (IOException)
-			{
-				// No console attached (e.g. captured/redirected stdout): nothing to read, so
-				// substitute the default rather than let the exception reach the caller.
-				return (DefaultWindowWidth, DefaultWindowHeight, true);
-			}
+			int usableWidth = width > 0 ? width : Configuration.SystemDefaults.FallbackTerminalWidth;
+			int usableHeight = height > 0 ? height : Configuration.SystemDefaults.FallbackTerminalHeight;
+			return (usableWidth, usableHeight, usableWidth != width || usableHeight != height);
 		}
 
 		/// <summary>
 		/// Gets the terminal window size via ioctl TIOCGWINSZ, bypassing Console.WindowWidth/Height
 		/// which goes through ConsolePal and may trigger tcsetattr.
-		/// Falls back to Console.WindowWidth/Height if ioctl fails. Never returns a non-positive
-		/// dimension: <c>substituted</c> reports whether the default was used.
+		/// Falls back to Console.WindowWidth/Height if ioctl fails, and to a fixed size if those do not
+		/// know it either, which <c>substituted</c> reports.
 		/// </summary>
 		public static (int width, int height, bool substituted) GetWindowSize()
 		{
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-				return ReadConsoleSizeGuarded();
+				return UsableWindowSize(Console.WindowWidth, Console.WindowHeight);
 
 			uint req = RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? TIOCGWINSZ_MAC : TIOCGWINSZ_LINUX;
 			int fd = StdinFd;
@@ -595,7 +594,7 @@ namespace SharpConsoleUI.Drivers.Input
 			}
 
 			// Fallback — only reached if ioctl fails
-			return ReadConsoleSizeGuarded();
+			return UsableWindowSize(Console.WindowWidth, Console.WindowHeight);
 		}
 
 		/// <summary>

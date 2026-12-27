@@ -19,7 +19,6 @@ namespace SharpConsoleUI.Drivers.Input
 	{
 		private const int ReadBufferSize = 256;
 		private const int EscTimeoutMs = 50; // vim/tmux convention for ESC vs ESC-prefix
-		private const int InputPollMs = 100; // How often an idle wait looks at the cancellation token
 
 		private readonly Stream _stdin;
 		private readonly AnsiInputParser _parser;
@@ -192,7 +191,7 @@ namespace SharpConsoleUI.Drivers.Input
 				if (_waitForInput == null)
 					return true;
 
-				if (_waitForInput(InputPollMs))
+				if (_waitForInput(Configuration.SystemDefaults.InputReaderPollMs))
 					return !cancellationToken.IsCancellationRequested;
 			}
 

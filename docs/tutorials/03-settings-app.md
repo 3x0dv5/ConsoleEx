@@ -121,6 +121,7 @@ Alternatively, subscribe to `nav.SelectedItemChanged` and manipulate `nav.Conten
 Each slider's `ValueChanged` event fires on every drag tick — use it to update the window background gradient immediately.
 
 ```csharp
+using SharpConsoleUI;
 using SharpConsoleUI.Helpers;
 using SharpConsoleUI.Rendering;
 
@@ -339,4 +340,4 @@ windowSystem.Run();
 
 This is the final tutorial in the series.
 
-You've now covered the core SharpConsoleUI patterns. Explore the [Controls Reference](../CONTROLS.md), [Builders Reference](../BUILDERS.md), and project templates (`dotnet new tui-app`) for next steps.
+You've now covered the core SharpConsoleUI patterns. Explore the [Controls Reference](../CONTROLS.md), [Builders Reference](../BUILDERS.md), and [project templates](../TEMPLATES.md) for next steps.
