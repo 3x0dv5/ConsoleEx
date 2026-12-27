@@ -93,6 +93,42 @@ namespace SharpConsoleUI.Configuration
 		public const int DriverLoopRetryDelayMs = 50;
 
 		/// <summary>
+		/// How long the terminal's size has to be still after a resize before the whole screen is painted
+		/// once more, in milliseconds (default: 150ms).
+		/// </summary>
+		public const int ResizeSettleMs = 150;
+
+		/// <summary>Columns to use when the terminal reports no usable width (default: 80).</summary>
+		public const int FallbackTerminalWidth = 80;
+
+		/// <summary>Rows to use when the terminal reports no usable height (default: 24).</summary>
+		public const int FallbackTerminalHeight = 24;
+
+		/// <summary>
+		/// How long a process that is ending waits for a frame being painted before it puts the terminal
+		/// back, in milliseconds (default: 250ms).
+		/// </summary>
+		public const int ExitPaintWaitMs = 250;
+
+		/// <summary>
+		/// How long the Windows driver waits, after it told the terminal to stop reporting keys and the
+		/// mouse, before it throws away what still arrived, in milliseconds (default: 100ms).
+		/// </summary>
+		public const int ExitInputWaitMs = 100;
+
+		/// <summary>
+		/// How often the Unix input reader, while nothing is typed, checks whether it was told to stop, in
+		/// milliseconds (default: 100ms).
+		/// </summary>
+		public const int InputReaderPollMs = 100;
+
+		/// <summary>
+		/// How long the Unix driver waits for its input reader to finish before it gives the terminal back,
+		/// in milliseconds (default: 250ms). Longer than <see cref="InputReaderPollMs"/>.
+		/// </summary>
+		public const int InputReaderStopWaitMs = 250;
+
+		/// <summary>
 		/// Fast loop idle time when rendering without frame rate limit (default: 10ms)
 		/// </summary>
 		public const int FastLoopIdleMs = 10;

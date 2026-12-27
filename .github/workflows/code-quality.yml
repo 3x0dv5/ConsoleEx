@@ -15,6 +15,9 @@ on:
       - 'SharpConsoleUI/**'
       - 'SharpConsoleUI.Tests/**'
       - 'SharpConsoleUI.Tests/aot.test/**'
+      - 'templates/**'
+      - 'tools/schost/**'
+      - 'docs/scripting/**'
       - '.editorconfig'
       - '.github/workflows/code-quality.yml'
   pull_request:
@@ -23,6 +26,9 @@ on:
       - 'SharpConsoleUI/**'
       - 'SharpConsoleUI.Tests/**'
       - 'SharpConsoleUI.Tests/aot.test/**'
+      - 'templates/**'
+      - 'tools/schost/**'
+      - 'docs/scripting/**'
       - '.editorconfig'
       - '.github/workflows/code-quality.yml'
   workflow_dispatch:
@@ -132,6 +138,29 @@ jobs:
           echo "## Tests" >> "$GITHUB_STEP_SUMMARY"
           dotnet test SharpConsoleUI.Tests/SharpConsoleUI.Tests.csproj -c Release --no-build --verbosity normal --blame-hang --blame-hang-timeout 120s --blame-hang-dump-type none
           echo "✅ Tests passed." >> "$GITHUB_STEP_SUMMARY"
+
+  # Creates, builds and starts every project template against this commit's library, so a
+  # template cannot stop working, or drift from the API, without anyone noticing.
+  templates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.4xx
+          cache: true
+          cache-dependency-path: SharpConsoleUI/SharpConsoleUI.csproj
+
+      - name: Create, build and start each template (blocking)
+        run: templates/check.sh
+
+      - name: Use each script template in a pipeline (blocking)
+        run: docs/scripting/check.sh
+
+      - name: Test schost (blocking)
+        run: dotnet test tools/schost/tests/schost.Tests/schost.Tests.csproj --nologo
 
   # Proves the library is NativeAOT-compatible: publishes the AotSmoke sample with
   # PublishAot=true (the csproj treats trim/AOT IL warnings as errors), then runs the

@@ -147,9 +147,6 @@ namespace SharpConsoleUI.Drivers
 
 		/// <summary>The task running the raw tty reader, so Stop can wait for it to leave the terminal.</summary>
 		private Task? _inputTask;
-
-		// Longer than the reader's poll interval, and well inside the second the watchdog gives a forced exit.
-		private static readonly TimeSpan InputStopLimit = TimeSpan.FromMilliseconds(250);
 		private readonly nint _errorHandle;
 		private readonly nint _inputHandle;
 		private readonly uint _originalErrorConsoleMode;
@@ -164,14 +161,22 @@ namespace SharpConsoleUI.Drivers
 
 		// Whether each handle is a real console whose mode we captured and must restore.
 		private readonly bool _inputModeCaptured;
+
+		/// <summary>Whether the Windows console is in the mode keys are read in.</summary>
+		private bool _readingKeys;
+
 		private readonly bool _outputModeCaptured;
 		private readonly bool _errorModeCaptured;
 		private ConsoleBuffer? _consoleBuffer;
-		private int _lastConsoleHeight;
-		private int _lastConsoleWidth;
-		private bool _lastSizeSubstituted;
+		private ResizeWatch _resizeWatch = new(new Size(0, 0));
+		private PosixSignalRegistration? _resizeSignal;
 		private bool _running = false;
 		private EventHandler? _processExitHandler;
+		private UnhandledExceptionEventHandler? _unhandledExceptionHandler;
+
+		/// <summary>Set once a dying process has begun putting the terminal back: nothing may draw after that.</summary>
+		private volatile bool _terminalHandedBack;
+		private volatile bool _hasStarted;
 
 		/// <summary>
 		/// Initializes a new instance of the <see cref="NetConsoleDriver"/> class with configuration options.
@@ -210,7 +215,6 @@ namespace SharpConsoleUI.Drivers
 				// #42). Wrapped in try/catch because some hosts (redirected stdin, certain
 				// terminals) reject setting InputEncoding — copy/paste of ASCII must still work.
 				try { Console.InputEncoding = Encoding.UTF8; } catch { /* best-effort */ }
-				Console.TreatControlCAsInput = true;
 			}
 			else
 			{
@@ -234,29 +238,29 @@ namespace SharpConsoleUI.Drivers
 					_originalInputConsoleMode = mode;
 					_inputModeCaptured = true;
 
-					mode |= ENABLE_MOUSE_INPUT;
+					// Whether the console takes VT input is worth knowing rather than guessing: with it OFF
+					// the console reports ControlKeyState itself and Ctrl+Shift+letter works through the
+					// legacy path, while with it ON that state is zeroed and only win32-input-mode can
+					// carry the modifier. Two different mechanisms behind the same outcome, so the flag is
+					// recorded for diagnostics.
+					//
+					// Only tried here, and put back. Start changes the mode: until then the application
+					// may still ask a question with Console.ReadLine.
+					VirtualTerminalInputEnabled = SetConsoleMode(_inputHandle, mode | ENABLE_VIRTUAL_TERMINAL_INPUT)
+						&& GetConsoleMode(_inputHandle, out uint after)
+						&& (after & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0;
+					SetConsoleMode(_inputHandle, mode);
+				}
 
-					if ((mode & ENABLE_VIRTUAL_TERMINAL_INPUT) < ENABLE_VIRTUAL_TERMINAL_INPUT)
-					{
-						mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
-
-						// Best-effort: a console that refuses VT input still renders, it just loses
-						// the richer input encoding. Refusing to start would be worse.
-						//
-						// Whether it took is worth knowing rather than guessing: with VT input OFF
-						// the console reports ControlKeyState itself and Ctrl+Shift+letter works
-						// through the legacy path, while with it ON that state is zeroed and only
-						// win32-input-mode can carry the modifier. Two different mechanisms behind
-						// the same outcome, so the flag is recorded for diagnostics.
-						VirtualTerminalInputEnabled = SetConsoleMode(_inputHandle, mode)
-							&& GetConsoleMode(_inputHandle, out uint after)
-							&& (after & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0;
-					}
-					else
-					{
-						VirtualTerminalInputEnabled = true;
-						SetConsoleMode(_inputHandle, mode); // the mouse still has to be asked for
-					}
+				// stderr is only ever written to; it is never reopened against the console device,
+				// because a redirected stderr is a deliberate choice by the caller (2> log.txt).
+				// Read before stdout is changed: both are usually the same console, and the mode saved
+				// here is the one restored last.
+				_errorHandle = GetStdHandle(STD_ERROR_HANDLE);
+				if (GetConsoleMode(_errorHandle, out uint errorMode))
+				{
+					_originalErrorConsoleMode = errorMode;
+					_errorModeCaptured = true;
 				}
 
 				_outputHandle = ResolveWindowsConsoleHandle(
@@ -275,15 +279,8 @@ namespace SharpConsoleUI.Drivers
 					}
 				}
 
-				// stderr is only ever written to; it is never reopened against the console device,
-				// because a redirected stderr is a deliberate choice by the caller (2> log.txt).
-				_errorHandle = GetStdHandle(STD_ERROR_HANDLE);
-
-				if (GetConsoleMode(_errorHandle, out mode))
+				if (_errorModeCaptured && GetConsoleMode(_errorHandle, out mode))
 				{
-					_originalErrorConsoleMode = mode;
-					_errorModeCaptured = true;
-
 					if ((mode & DISABLE_NEWLINE_AUTO_RETURN) < DISABLE_NEWLINE_AUTO_RETURN)
 					{
 						mode |= DISABLE_NEWLINE_AUTO_RETURN;
@@ -292,9 +289,16 @@ namespace SharpConsoleUI.Drivers
 				}
 			}
 
+			_consoleKeys = new Input.PassedOnSequenceReader(
+				new Input.WindowsConsoleKeySource(_inputHandle, AnsiSequenceByteTimeoutMs));
+
 			// Register process exit handler for emergency cleanup
 			_processExitHandler = OnProcessExit;
 			AppDomain.CurrentDomain.ProcessExit += _processExitHandler;
+
+			// An unhandled exception ends the process without raising ProcessExit.
+			_unhandledExceptionHandler = OnUnhandledException;
+			AppDomain.CurrentDomain.UnhandledException += _unhandledExceptionHandler;
 		}
 
 		/// <summary>
@@ -346,7 +350,7 @@ namespace SharpConsoleUI.Drivers
 		/// </summary>
 		internal bool UseDirectAnsi => _useDirectAnsi;
 
-		/// <summary>Reads the console size and reports whether a default had to be substituted.</summary>
+		/// <summary>Reads the terminal size and reports whether a fallback had to stand in for it.</summary>
 		private (Size Size, bool Substituted) ReadScreenSize()
 		{
 			if (_useDirectAnsi)
@@ -355,7 +359,7 @@ namespace SharpConsoleUI.Drivers
 				return (new Size(w, h), substituted);
 			}
 
-			var (cw, ch, consoleSubstituted) = TerminalRawMode.ReadConsoleSizeGuarded();
+			var (cw, ch, consoleSubstituted) = TerminalRawMode.UsableWindowSize(Console.WindowWidth, Console.WindowHeight);
 			return (new Size(cw, ch), consoleSubstituted);
 		}
 
@@ -442,6 +446,7 @@ namespace SharpConsoleUI.Drivers
 			// Unix always uses raw mode to bypass ConsolePal
 			bool isUnix = !RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 			_useDirectAnsi = isUnix;
+			_hasStarted = true;
 
 			// Enter raw mode before creating console buffer (so ioctl is available)
 			if (_useDirectAnsi)
@@ -457,11 +462,9 @@ namespace SharpConsoleUI.Drivers
 				}
 			}
 
-			log?.LogDebug("Querying terminal size (ioctl on Unix)", "Driver");
 			var (screenSize, sizeSubstituted) = ReadScreenSize(); // Uses ioctl if _useDirectAnsi
 			if (sizeSubstituted)
-				log?.LogWarning($"No usable terminal size reported; using the {TerminalRawMode.DefaultWindowWidth}x{TerminalRawMode.DefaultWindowHeight} default.", "Driver");
-			_lastSizeSubstituted = sizeSubstituted;
+				log?.LogWarning($"The terminal reports no usable size; using {screenSize.Width}x{screenSize.Height}", "Driver");
 			log?.LogDebug($"Terminal size: {screenSize.Width}x{screenSize.Height}", "Driver");
 
 			if (RenderMode.Buffer == RenderMode)
@@ -519,7 +522,10 @@ namespace SharpConsoleUI.Drivers
 			// ignores it simply keeps sending what it sent before, which the parser still decodes.
 			// The fallback is therefore the ABSENCE of a change rather than a second code path.
 			if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+			{
+				StartReadingKeys();
 				WriteOutput("\x1b[?9001h");
+			}
 
 			// Disable autowrap to prevent terminal scroll when writing to bottom-right corner
 			WriteOutput("\x1b[?7l");
@@ -547,8 +553,12 @@ namespace SharpConsoleUI.Drivers
 			Helpers.TerminalCapabilities.DetectClipboardEnvironment();
 			Helpers.ClipboardHelper.RegisterOsc52Emitter(WriteClipboardOsc52);
 
-			_lastConsoleWidth = screenSize.Width;
-			_lastConsoleHeight = screenSize.Height;
+			_resizeWatch = new ResizeWatch(screenSize);
+			if (!OperatingSystem.IsWindows())
+			{
+				var watch = _resizeWatch;
+				_resizeSignal = PosixSignalRegistration.Create(PosixSignal.SIGWINCH, _ => watch.Signal());
+			}
 
 			if (_useDirectAnsi)
 			{
@@ -562,7 +572,7 @@ namespace SharpConsoleUI.Drivers
 				if (ttyStream != null)
 				{
 					var parser = new AnsiInputParser { ReportsFocus = reportFocus };
-					var reader = new UnixStdinReader(ttyStream, parser, TerminalRawMode.WaitForInput);
+					var reader = new UnixStdinReader(ttyStream, parser, TerminalRawMode.CanWaitForInput() ? TerminalRawMode.WaitForInput : null);
 					var cts = _rawInputCts;
 
 					// Held so Stop can end the auto-repeat without waiting for the
@@ -598,6 +608,45 @@ namespace SharpConsoleUI.Drivers
 			var resizeTask = Task.Run(() => RunDriverLoop("Resize", ResizeLoop));
 		}
 
+		/// <summary>
+		/// Puts the Windows console in the mode keys are read in. <see cref="Cleanup"/> puts the shell's
+		/// mode back.
+		/// </summary>
+		private void StartReadingKeys()
+		{
+			if (!_inputModeCaptured) return;
+			SetConsoleMode(_inputHandle, KeyReadingMode(_originalInputConsoleMode, VirtualTerminalInputEnabled));
+			_readingKeys = true;
+		}
+
+		/// <summary>
+		/// The input mode for reading keys one by one: with the mouse, with Ctrl+C as a key, and without
+		/// line input. While that is on, Windows takes Ctrl+S as "pause the output": every write waits
+		/// until another key is pressed, and both keys are lost.
+		/// </summary>
+		/// <param name="shellMode">The mode the console was in.</param>
+		/// <param name="vtInput">Whether the console takes VT input. One that does not still works, with
+		/// a poorer input encoding.</param>
+		internal static uint KeyReadingMode(uint shellMode, bool vtInput)
+		{
+			// Echo is only allowed together with line input.
+			uint mode = (shellMode | ENABLE_MOUSE_INPUT) & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+			return vtInput ? mode | ENABLE_VIRTUAL_TERMINAL_INPUT : mode;
+		}
+
+		/// <summary>
+		/// Called once the terminal was told to stop reporting. Throws away what it reported until then,
+		/// such as the release of the key that quit the application, so the shell does not show it as text.
+		/// Unix does the same when it leaves raw mode.
+		/// </summary>
+		private void DiscardLateInput()
+		{
+			if (!_readingKeys) return;
+			_readingKeys = false;
+			Thread.Sleep(Configuration.SystemDefaults.ExitInputWaitMs);
+			FlushConsoleInputBuffer(_inputHandle);
+		}
+
 		/// <summary>Waits, within a limit, for the input reader to finish.</summary>
 		/// <param name="reader">The reader task; null when no raw reader runs.</param>
 		/// <param name="limit">The longest time to wait.</param>
@@ -616,11 +665,14 @@ namespace SharpConsoleUI.Drivers
 		{
 			_running = false;
 
+			_resizeSignal?.Dispose();
+			_resizeSignal = null;
+
 			// Cancel raw input reader if active
 			try { _rawInputCts?.Cancel(); } catch { }
 
 			// Do not hand the terminal back while the reader may still take bytes from it.
-			WaitForReader(_inputTask, InputStopLimit);
+			WaitForReader(_inputTask, TimeSpan.FromMilliseconds(Configuration.SystemDefaults.InputReaderStopWaitMs));
 			if (_inputTask is { IsCompleted: false })
 				_consoleWindowSystem?.LogService?.LogDebug("Input reader still running after Stop", "Driver");
 			_inputTask = null;
@@ -679,6 +731,11 @@ namespace SharpConsoleUI.Drivers
 			{
 				AppDomain.CurrentDomain.ProcessExit -= _processExitHandler;
 				_processExitHandler = null;
+			}
+			if (_unhandledExceptionHandler != null)
+			{
+				AppDomain.CurrentDomain.UnhandledException -= _unhandledExceptionHandler;
+				_unhandledExceptionHandler = null;
 			}
 
 			// Post-restore cleanup via Console (now that Console.Out is back)
@@ -740,8 +797,6 @@ namespace SharpConsoleUI.Drivers
 
 			Thread.Sleep(50);
 
-			Cleanup();
-
 			if (stdoutIsTerminal)
 				Console.Clear();
 
@@ -749,6 +804,11 @@ namespace SharpConsoleUI.Drivers
 			SetCursorVisible(true);
 			if (stdoutIsTerminal)
 				ResetCursorShape();
+
+			DiscardLateInput();
+
+			// Last: with its own modes back, a console that does not process escape codes prints them.
+			Cleanup();
 
 			// Unregister the OSC 52 emitter so a stopped driver doesn't keep a dangling delegate.
 			Helpers.ClipboardHelper.RegisterOsc52Emitter(null);
@@ -758,6 +818,7 @@ namespace SharpConsoleUI.Drivers
 		/// <inheritdoc/>
 		public void SetCursorPosition(int x, int y)
 		{
+			if (_terminalHandedBack) return;
 			int col = Math.Clamp(x + 1, 1, 9999);
 			int row = Math.Clamp(y + 1, 1, 9999);
 			if (_useDirectAnsi)
@@ -769,6 +830,7 @@ namespace SharpConsoleUI.Drivers
 		/// <inheritdoc/>
 		public void SetCursorVisible(bool visible)
 		{
+			if (_terminalHandedBack) return;
 			if (_useDirectAnsi)
 				WriteOutput(visible ? "\x1b[?25h" : "\x1b[?25l");
 			else
@@ -797,6 +859,7 @@ namespace SharpConsoleUI.Drivers
 		/// <inheritdoc/>
 		public void SetCursorShape(Core.CursorShape shape, Core.CursorBlink blink)
 		{
+			if (_terminalHandedBack) return;
 			int code = DecscusrCode(shape, blink);
 			WriteOutput($"\x1b[{code} q");
 		}
@@ -804,6 +867,8 @@ namespace SharpConsoleUI.Drivers
 		/// <inheritdoc/>
 		public void ResetCursorShape()
 		{
+			// Redirected, stdout is the application's own output and not the terminal.
+			if (!_useDirectAnsi && Console.IsOutputRedirected) return;
 			WriteOutput("\x1b[0 q");
 		}
 
@@ -883,8 +948,8 @@ namespace SharpConsoleUI.Drivers
 		/// so a missing end marker cannot hang the loop. ReadKey blocks for the in-flight payload, so
 		/// this does not gate on <see cref="Console.KeyAvailable"/> (which can briefly read false mid-paste).
 		/// </summary>
-		private static string ReadBracketedPastePayload()
-			=> ReadBracketedPastePayload(ConsoleKeys);
+		private string ReadBracketedPastePayload()
+			=> ReadBracketedPastePayload(_consoleKeys);
 
 		/// <summary>
 		/// Reads a bracketed-paste payload from <paramref name="source"/> until the <c>ESC[201~</c> end
@@ -910,6 +975,7 @@ namespace SharpConsoleUI.Drivers
 					break; // No further bytes within the budget — the paste is over or was truncated.
 
 				sb.Append(k.KeyChar);
+				if (k.KeyChar == '_') ReplaceKeyReport(sb);
 				if (TryExtractBracketedPaste(sb, out string payload))
 					return payload;
 			}
@@ -917,6 +983,25 @@ namespace SharpConsoleUI.Drivers
 			// Cap or gap reached without an end marker: return whatever we have, stripping a trailing
 			// partial marker.
 			return StripPasteEndMarker(sb.ToString());
+		}
+
+		/// <summary>
+		/// If <paramref name="buffer"/> ends with a win32-input-mode report, puts the character it types in
+		/// its place. In that mode pasted text can arrive as key presses between the two markers.
+		/// </summary>
+		private static void ReplaceKeyReport(StringBuilder buffer)
+		{
+			int start = buffer.Length - 1;
+			int earliest = Math.Max(0, buffer.Length - MaxAnsiSequenceChars);
+			while (start > earliest && buffer[start] != '\x1b') start--;
+			if (buffer[start] != '\x1b' || buffer[start + 1] != '[') return;
+
+			const int introducer = 2; // ESC [
+			string fields = buffer.ToString(start + introducer, buffer.Length - start - introducer - 1);
+			if (!Input.AnsiInputParser.TryDecodeWin32Input(fields, out ConsoleKeyInfo? key)) return;
+
+			buffer.Length = start;
+			if (key is { KeyChar: not '\0' } typed) buffer.Append(typed.KeyChar);
 		}
 
 		/// <summary>
@@ -962,34 +1047,13 @@ namespace SharpConsoleUI.Drivers
 		internal interface IConsoleKeySource
 		{
 			bool TryReadKey(out ConsoleKeyInfo key);
+
+			/// <summary>Whether something is waiting right now.</summary>
+			bool KeyAvailable => true;
 		}
 
-		/// <summary>Production <see cref="IConsoleKeySource"/> backed by <see cref="Console"/>.</summary>
-		private sealed class ConsoleKeySource : IConsoleKeySource
-		{
-			public bool TryReadKey(out ConsoleKeyInfo key)
-			{
-				// Wait briefly for the next byte of an in-flight sequence. A bracketed-paste start
-				// marker (ESC[200~) can be split across console-input chunks, so we must not conclude
-				// the sequence ended the instant KeyAvailable reads false — that split garbled
-				// consecutive pastes (issue #42). Bounded by AnsiSequenceByteTimeoutMs so a genuine
-				// lone ESC[ (e.g. Alt+[) and malformed sequences terminate instead of hanging.
-				var sw = Stopwatch.StartNew();
-				while (sw.ElapsedMilliseconds < AnsiSequenceByteTimeoutMs)
-				{
-					if (Console.KeyAvailable)
-					{
-						key = Console.ReadKey(true);
-						return true;
-					}
-					Thread.Sleep(1);
-				}
-				key = default;
-				return false;
-			}
-		}
-
-		private static readonly IConsoleKeySource ConsoleKeys = new ConsoleKeySource();
+		/// <summary>What the Windows input loop reads.</summary>
+		private readonly Input.PassedOnSequenceReader _consoleKeys;
 
 		/// <summary>
 		/// Collects the parameter/intermediate/final bytes of a CSI/SS3 sequence after the initial
@@ -1140,10 +1204,35 @@ namespace SharpConsoleUI.Drivers
 		/// This handler ensures console cleanup even during forceful termination,
 		/// crashes, or abnormal exits. Errors are swallowed since process is exiting.
 		/// </remarks>
-		private void OnProcessExit(object? sender, EventArgs e)
+		private void OnProcessExit(object? sender, EventArgs e) => HandBackTerminal();
+
+		/// <summary>
+		/// Puts the terminal back when an exception nobody caught is about to end the process.
+		/// </summary>
+		private void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
 		{
+			if (e.IsTerminating) HandBackTerminal();
+		}
+
+		/// <summary>Runs the emergency cleanup once, with the painting stopped.</summary>
+		private void HandBackTerminal()
+		{
+			if (_terminalHandedBack) return;
+			_terminalHandedBack = true;
+
+			// Unix has nothing to give back before Start. The codes would only end up in the output of a
+			// script that checked its input and stopped. Windows changes the console in the constructor.
+			if (!_hasStarted && !RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return;
+
 			try
 			{
+				// The other threads are still running. A frame under way finishes first; the next one
+				// finds the buffer locked. Not waited for without end: the thread that is painting may
+				// be the one that is stuck.
+				if (_consoleBuffer is { } buffer) buffer.Lock = true;
+				if (Monitor.TryEnter(_consoleLock, Configuration.SystemDefaults.ExitPaintWaitMs))
+					Monitor.Exit(_consoleLock);
+
 				EmergencyCleanup();
 			}
 			catch
@@ -1165,6 +1254,7 @@ namespace SharpConsoleUI.Drivers
 			try
 			{
 				RestoreTitleAndPointer();
+				ResetCursorShape();
 
 				// Write cleanup via raw write BEFORE restoring terminal
 				if (TerminalRawMode.IsRawModeActive)
@@ -1227,6 +1317,9 @@ namespace SharpConsoleUI.Drivers
 				}
 				else
 				{
+					// There is no alternate screen to leave here. What the runtime prints next goes below
+					// what is left of the application, not across it.
+					cleanupSequence = "\x1b[9999;1H" + cleanupSequence;
 					Console.Error.Write(cleanupSequence);
 					Console.Error.Flush();
 				}
@@ -1242,6 +1335,7 @@ namespace SharpConsoleUI.Drivers
 
 				Thread.Sleep(50);
 
+				DiscardLateInput();
 				Cleanup(); // Windows: the console modes the shell had
 			}
 			catch
@@ -1381,6 +1475,9 @@ namespace SharpConsoleUI.Drivers
 		private static extern bool CloseHandle(nint hObject);
 
 		[DllImport("kernel32.dll")]
+		private static extern bool FlushConsoleInputBuffer(nint hConsoleInput);
+
+		[DllImport("kernel32.dll")]
 		private static extern bool SetConsoleMode(nint hConsoleHandle, uint dwMode);
 
 		// Unix signal constants for direct suppression via libc signal()
@@ -1411,9 +1508,9 @@ namespace SharpConsoleUI.Drivers
 		/// APIs — <c>ReadKey</c>, <c>KeyAvailable</c>, <c>Write</c>, the cursor and buffer APIs — and
 		/// every one of them acts on the process's STANDARD handles. When those are redirected they
 		/// refer to a pipe or a file rather than the console, so input cannot be read and UI frames
-		/// would be written into the caller's data stream. The failures are not theoretical: setting
-		/// <c>TreatControlCAsInput</c> throws for redirected stdin, and <c>CursorVisible</c> throws for
-		/// redirected stdout, each with an unhelpful "The handle is invalid".
+		/// would be written into the caller's data stream. The failures are not theoretical:
+		/// <c>KeyAvailable</c> throws for redirected stdin, and <c>CursorVisible</c> throws for
+		/// redirected stdout, neither with a helpful message.
 		///
 		/// <para>Unix does not have this problem because the driver never uses <see cref="Console"/>
 		/// for UI there: it opens <c>/dev/tty</c>, writes to that fd directly, and points
@@ -1538,9 +1635,8 @@ namespace SharpConsoleUI.Drivers
 				// concurrent Console I/O from corrupting ANSI sequence parsing
 				lock (_consoleLock)
 				{
-					if (Console.KeyAvailable)
+					if (_consoleKeys.KeyAvailable && _consoleKeys.TryReadFirstKey(out var key))
 					{
-						var key = Console.ReadKey(true);
 
 						List<ConsoleKeyInfo> consoleKeyInfoSequence = new List<ConsoleKeyInfo>();
 						consoleKeyInfoSequence.Add(key);
@@ -1587,9 +1683,8 @@ namespace SharpConsoleUI.Drivers
 
 						if (key.KeyChar == '\x1b' || key.KeyChar == '\u001b') // ESC character
 						{
-							if (Console.KeyAvailable)
+							if (_consoleKeys.KeyAvailable && _consoleKeys.TryReadKey(out var nextKey))
 							{
-								var nextKey = Console.ReadKey(true);
 								consoleKeyInfoSequence.Add(nextKey);
 
 								if (nextKey.KeyChar == '[' || nextKey.KeyChar == 'O') // Handle both CSI and SS3
@@ -1599,7 +1694,7 @@ namespace SharpConsoleUI.Drivers
 									// start marker between two back-to-back pastes and leak the payload through
 									// the per-char parser, garbling it (issue #42, consecutive-paste regression).
 									var ansiSequence = new StringBuilder(
-										ReadAnsiSequence(ConsoleKeys, consoleKeyInfoSequence));
+										ReadAnsiSequence(_consoleKeys, consoleKeyInfoSequence));
 
 									// Bracketed paste: terminal sent ESC[200~ as the start marker. Collect the
 									// payload (decoded by Console.ReadKey under the UTF-8 input encoding) until
@@ -1942,19 +2037,16 @@ namespace SharpConsoleUI.Drivers
 				// Media/Special keys  
 				case 'M': // Mouse events - legacy X10 format (ESC [ M <button> <x> <y>)
 						  // Read the remaining mouse data for X10 format
-					if (Console.KeyAvailable)
+					if (_consoleKeys.KeyAvailable && _consoleKeys.TryReadKey(out var button))
 					{
-						var button = Console.ReadKey(true);
 						consoleKeyInfoSequence.Add(button);
 
-						if (Console.KeyAvailable)
+						if (_consoleKeys.KeyAvailable && _consoleKeys.TryReadKey(out var xPos))
 						{
-							var xPos = Console.ReadKey(true);
 							consoleKeyInfoSequence.Add(xPos);
 
-							if (Console.KeyAvailable)
+							if (_consoleKeys.KeyAvailable && _consoleKeys.TryReadKey(out var yPos))
 							{
-								var yPos = Console.ReadKey(true);
 								consoleKeyInfoSequence.Add(yPos);
 
 								if (ParseMouseSequence(consoleKeyInfoSequence.ToArray(), out List<MouseFlags> mouseFlags, out Point pos))
@@ -2011,27 +2103,23 @@ namespace SharpConsoleUI.Drivers
 		{
 			while (_running == true)
 			{
-				var (currentSize, sizeSubstituted) = ReadScreenSize(); // Uses ioctl when _useDirectAnsi
-				if (sizeSubstituted != _lastSizeSubstituted)
-				{
-					_consoleWindowSystem?.LogService?.LogWarning(
-						sizeSubstituted ? "Terminal size became unreadable; using the default." : "Terminal size became readable again.",
-						"Driver");
-					_lastSizeSubstituted = sizeSubstituted;
-				}
-				if (currentSize.Width != _lastConsoleWidth || currentSize.Height != _lastConsoleHeight)
-				{
-					// Recorded before the handlers run, so one that throws is not called again for the
-					// same resize on every pass.
-					_lastConsoleWidth = currentSize.Width;
-					_lastConsoleHeight = currentSize.Height;
+				var currentSize = ScreenSize; // Uses ioctl when _useDirectAnsi
 
+				// Recorded before the handlers run, so one that throws is not called again for the same
+				// resize on every pass.
+				if (_resizeWatch.IsNewSize(currentSize, Environment.TickCount64))
+				{
 					// This thread only watches. The buffer and the windows change on the thread that
 					// paints them, or a frame could be drawn half in one size and half in the other.
 					if (_consoleWindowSystem is { } system)
 						system.RunOnUIThread(() => ApplyResize(currentSize), "resize");
 					else
 						ApplyResize(currentSize);
+				}
+				else if (_resizeWatch.HasSettled(Environment.TickCount64))
+				{
+					if (_consoleWindowSystem is { } system)
+						system.RunOnUIThread(system.ForceFullRepaint, "resize:settled");
 				}
 				consecutiveFailures = 0;
 				Thread.Sleep(50);
@@ -2040,6 +2128,9 @@ namespace SharpConsoleUI.Drivers
 
 		private void ApplyResize(Size currentSize)
 		{
+			// A new buffer would not be locked, and would draw over the shell.
+			if (_terminalHandedBack) return;
+
 			if (RenderMode.Buffer == RenderMode)
 			{
 				_consoleBuffer!.Lock = true;

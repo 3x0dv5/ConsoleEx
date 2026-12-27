@@ -299,12 +299,37 @@ public class Win32InputModeTests
 	[InlineData("79;0;111;0;0;1")]   // key-up
 	[InlineData("16;0;0;1;16;1")]    // bare Shift press
 	[InlineData("0;0;0;1;0;1")]      // nothing to name, nothing to type
+	[InlineData("18;56;0;0;0;1")]    // Alt let go
+	[InlineData("18;56;0;1;2;1")]    // Alt pressed
 	public void SharedDecoder_ValidNonKeystroke_SucceedsWithNoKey(string paramStr)
 	{
 		bool ok = AnsiInputParser.TryDecodeWin32Input(paramStr, out ConsoleKeyInfo? key);
 
 		Assert.True(ok);     // well-formed: NOT an unknown sequence
 		Assert.Null(key);    // but nothing to deliver
+	}
+
+	/// <summary>Alt with numpad digits types its character when Alt is let go, with no modifier.</summary>
+	[Fact]
+	public void SharedDecoder_AltRelease_TypesTheCharacterItCarries()
+	{
+		Assert.True(AnsiInputParser.TryDecodeWin32Input("18;56;55357;0;0;1", out ConsoleKeyInfo? key));
+
+		Assert.Equal(new ConsoleKeyInfo('\uD83D', ConsoleKey.None, false, false, false), key);
+	}
+
+	/// <summary>
+	/// The mode a shell on Windows 11 hands over, and the one keys are read in: no line input (it takes
+	/// Ctrl+S as "pause the output"), no echo, and Ctrl+C as a key.
+	/// </summary>
+	[Theory]
+	[InlineData(0x01F7u, true, 0x03F0u)]
+	[InlineData(0x01F7u, false, 0x01F0u)]  // a console that refuses VT input
+	[InlineData(0x01E7u, true, 0x03F0u)]   // the mouse was off
+	[InlineData(0x03F0u, true, 0x03F0u)]
+	public void KeyReadingMode_IsMadeFromTheModeTheShellHad(uint shell, bool vtInput, uint expected)
+	{
+		Assert.Equal(expected, NetConsoleDriver.KeyReadingMode(shell, vtInput));
 	}
 
 	[Theory]

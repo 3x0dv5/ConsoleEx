@@ -144,8 +144,8 @@ Publishes the app as a self-contained single-file executable and creates distrib
 
 | Option | Description |
 |--------|-------------|
-| `-o`, `--output` | Output directory (default: `publish/` in project dir) |
-| `-r`, `--runtime` | Runtime identifier, e.g. `win-x64`, `linux-x64` (default: current platform) |
+| `-o`, `--output` | Output directory (default: `output` in `schost.json`, or `publish/` in the project) |
+| `-r`, `--runtime` | Runtime identifier, e.g. `win-x64`, `linux-x64` (default: `target` in `schost.json`, or this machine) |
 | `--installer` | Build an Inno Setup installer (Windows only) |
 | `--no-trim` | Disable IL trimming |
 | `--no-self-contained` | Don't bundle the .NET runtime |
@@ -155,8 +155,8 @@ Publishes the app as a self-contained single-file executable and creates distrib
 | Artifact | Description |
 |----------|-------------|
 | `app/` directory | Published executable + dependencies |
-| `.cmd` / `.desktop` | Launcher script (tries WT, falls back to direct) |
-| `.svg` icon | Generated from app title initial (or copied custom icon) |
+| Launcher | `.cmd` for Windows, `.sh` for Linux, `.command` for macOS. Finds the app next to itself, so the folder can be moved |
+| `.svg` icon | Drawn from the first letter of the title, or your own icon (Linux) |
 | Portable `.zip` | Ready-to-distribute archive |
 | `*-setup.exe` | Inno Setup installer (if `--installer`) |
 
@@ -177,12 +177,20 @@ schost install [project] --exe <path> [--uninstall]
 Registers or unregisters a terminal profile for the app.
 
 - **Windows**: Installs a Windows Terminal fragment profile — the app appears in the WT dropdown alongside PowerShell and CMD
-- **Linux**: Creates a `.desktop` file for application launchers
+- **Linux**: Adds the app to the applications menu, in `~/.local/share/applications`
 
 ```bash
 schost install --exe ./publish/app/MyApp.exe       # Register WT profile
-schost install --uninstall                          # Remove WT profile
+schost install --uninstall                          # Remove it again
 ```
+
+On Windows, the font, the font size and the colors need this profile: Windows Terminal takes them from nowhere
+else. Restart it after installing. Two things to know:
+
+- Windows Terminal sizes a new window for the font of its default profile. With a larger font of your own, fewer
+  `columns` and `rows` fit than you asked for.
+- After `--uninstall`, Windows Terminal may keep an entry for the profile in its own `settings.json`. schost does
+  not touch that file.
 
 ## Configuration (schost.json)
 
@@ -205,8 +213,8 @@ Created by `schost init`, this file lives next to the `.csproj`:
 | Field | Type | Description |
 |-------|------|-------------|
 | `title` | string | Window title (defaults to AssemblyName) |
-| `font` | string | Font face for terminal |
-| `fontSize` | int | Font size |
+| `font` | string | Font face for terminal (on Windows, needs `schost install`) |
+| `fontSize` | int | Font size (on Windows, needs `schost install`) |
 | `columns` | int | Terminal width in columns |
 | `rows` | int | Terminal height in rows |
 | `colorScheme` | string | Windows Terminal color scheme name |
@@ -252,7 +260,7 @@ Windows Terminal fragments are JSON files installed to `%LOCALAPPDATA%\Microsoft
 
 ### Linux
 
-schost auto-detects the best available terminal emulator:
+The user's own choice comes first, through `xdg-terminal-exec`. When it is missing, or `schost.json` asks for a size or a font, the first of these is used:
 
 | Terminal | Detection |
 |----------|-----------|
@@ -270,13 +278,13 @@ schost auto-detects the best available terminal emulator:
 
 The end user never interacts with schost. They receive one of:
 
-1. **Portable ZIP** — extract, double-click the `.cmd` launcher. Opens in Windows Terminal (or fallback console) with configured title, font, and colors. No install needed.
+1. **Portable ZIP, Windows**: extract, double-click the `.cmd` launcher. Opens in Windows Terminal, or the plain console, with the configured title and size. The font and colors need the profile (3). No install needed.
 
 2. **Installer** — run `setup.exe`. No admin required. Installs to `%LOCALAPPDATA%`, creates Start Menu shortcut. Optional desktop shortcut. Post-install launch option.
 
 3. **WT Profile** — app appears in Windows Terminal dropdown. Click to open in a new tab.
 
-4. **Linux .desktop** — app appears in GNOME/KDE application launcher. Click to open in the best available terminal.
+4. **Portable ZIP, Linux**: extract anywhere, then run `./MyApp.sh --install` once. The app is in the applications menu from then on, and opens in the user's own terminal, or the first known one when a size or font is configured. `./MyApp.sh --uninstall` removes it. In a terminal, `./MyApp.sh` starts it right there.
 
 The app opens in a terminal window that looks like a desktop app — custom title, configured font, proper size, no shell prompt visible.
 

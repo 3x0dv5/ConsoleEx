@@ -36,7 +36,7 @@ including responsive panes and flexible grids with fixed, auto-sized, and propor
 tracks, spans, and splitters. The compositor merges per-window buffers with per-cell
 alpha blending, so overlapping windows, animated backgrounds, and tween/easing
 animations all composite cleanly. A portal system for dropdowns, overlays, and toast
-notifications. 30+ controls (including an embedded PTY terminal that runs a real shell,
+notifications. 47 controls (including an embedded PTY terminal that runs a real shell,
 a video player, data tables, tree views, and markdown), a plugin architecture, and
 NativeAOT-ready.
 
@@ -150,8 +150,12 @@ dotnet add package SharpConsoleUI
 ```csharp
 using SharpConsoleUI;
 using SharpConsoleUI.Builders;
+using SharpConsoleUI.Configuration;
+using SharpConsoleUI.Controls;
 using SharpConsoleUI.Drivers;
+using SharpConsoleUI.Helpers;
 using SharpConsoleUI.Panel;
+using SharpConsoleUI.Rendering;
 
 var windowSystem = new ConsoleWindowSystem(
     new NetConsoleDriver(RenderMode.Buffer),
@@ -180,13 +184,15 @@ windowSystem.AddWindow(window);
 windowSystem.Run();
 ```
 
-Work that must not block the UI thread goes on a per-window background task:
+A window can have a loop of its own. This one runs on the UI thread, so it changes controls directly, and
+`await` keeps the screen alive:
 
 ```csharp
 var clockWindow = new WindowBuilder(windowSystem)
     .WithTitle("Digital Clock")
     .WithSize(40, 12)
-    .WithAsyncWindowThread(async (window, ct) =>
+    .AddControl(Controls.Markup().WithName("time").Build())
+    .WithWindowThreadOnUI(async (window, ct) =>
     {
         while (!ct.IsCancellationRequested)
         {
@@ -198,14 +204,41 @@ var clockWindow = new WindowBuilder(windowSystem)
     .Build();
 ```
 
+Heavy work goes in `WithAsyncWindowThread` instead, which runs in the background and hands its results over with
+`windowSystem.InvokeAsync`. See [Threading & Async](docs/THREADING_AND_ASYNC.md).
+
+### Test your UI without a terminal
+
+The same application runs with no terminal at all: type into it, click, resize it, and check what is on the
+screen. No mocks, and it works in CI.
+
+```csharp
+var driver = new HeadlessConsoleDriver(width: 60, height: 12);
+var system = new ConsoleWindowSystem(driver);
+var greeting = Controls.Markup("Who are you?").Build();
+var name = Controls.Prompt("Name: ").OnEntered((_, text) => greeting.Text = $"Hello, {text}!").Build();
+new WindowBuilder(system).WithTitle("Greeter").Maximized().AddControls(name, greeting).BuildAndShow();
+
+using var running = system.RunInBackground();
+foreach (char c in "Ada\r")
+    driver.SimulateKeyPress(new ConsoleKeyInfo(c, c == '\r' ? ConsoleKey.Enter : ConsoleKey.A, false, false, false));
+await system.WaitUntilSettledAsync();
+
+Assert.Contains(driver.CaptureComposed()!.ToLines(), line => line.Contains("Hello, Ada!"));
+```
+
+`WaitUntilSettledAsync` returns when the input is handled and the screen is painted, so tests need no sleeps.
+SharpMUTerm, WinASM65, Cratis and besm6.net test their UI this way. More in [Drivers](docs/DRIVERS.md).
+
 ### Project templates
 
 ```bash
 dotnet new install SharpConsoleUI.Templates
 
-dotnet new tui-app -n MyApp            # Starter app with list, button, notification
-dotnet new tui-dashboard -n MyDash     # Fullscreen dashboard with tabs and live metrics
-dotnet new tui-multiwindow -n MyApp    # Two windows with master-detail pattern
+dotnet new tui-app -n MyApp            # One full-screen window: input, list, background work
+dotnet new tui-dashboard -n MyDash     # Live zoomable chart, gauges, table, resizable panels
+dotnet new tui-multiwindow -n MyApp    # Two windows that work together
+dotnet new tui-workbench -n MyTool     # Menu, file tree, code editor, 100,000-row table, charts, log
 
 cd MyApp && dotnet run
 ```
@@ -332,6 +365,16 @@ Cross-platform database client bringing a Navicat-like management workflow to th
 Assembler for 6502 based systems with an interactive monitor: a file tree, a tabbed source editor with its own 6502 syntax highlighter and a listing gutter, and a RAM pane fed by emulator write watchpoints rather than polling. Drives Mesen2 and MesenCE over a Lua bridge. By [CodewinBzn](https://github.com/CodewinBzn).
 [github.com/CodewinBzn/WinASM65](https://github.com/CodewinBzn/WinASM65)
 
+#### besm6.net: BESM-6 emulator
+
+The console of a Soviet BESM-6 computer: registers, memory, lamps, printers, punch cards and the job queue of its operating system, with a code editor that highlights BESM-6 assembler. Tests its UI with the `HeadlessConsoleDriver`. By [EntityFX](https://github.com/EntityFX).
+[github.com/EntityFX/besm6.net](https://github.com/EntityFX/besm6.net)
+
+#### anya-assistant: personal AI assistant
+
+A Russian-language assistant for everyday tasks. Its terminal chat is built on `ChatTranscriptControl`, with Markdown answers, input history and command suggestions. By [anya27007](https://github.com/anya27007).
+[github.com/anya27007/anya-assistant](https://github.com/anya27007/anya-assistant)
+
 #### qairt-tui — Snapdragon NPU model runner
 
 Keyboard-driven .NET 10 console for taking HuggingFace models onto a Qualcomm Snapdragon X2 Elite NPU via the `geniex` runtime — find, convert, pull, chat, serve, and benchmark. Self-contained win-arm64/x64 releases, built on compositor windows, dialogs, toasts, and markup. By [Forrest Technologies](https://github.com/Forrest-Technologies).
@@ -341,12 +384,12 @@ Keyboard-driven .NET 10 console for taking HuggingFace models onto a Qualcomm Sn
 
 ## Controls
 
-30+ built-in controls including:
+47 built-in controls, including:
 
 **Input:** Button, Checkbox, Prompt, MultilineEdit (syntax highlighting, ~64 languages),
 Slider, RangeSlider, DatePicker, TimePicker, Dropdown, Menu, Toolbar
 
-**Display:** MarkupControl (Spectre-compatible markup everywhere), FigleControl,
+**Display:** MarkupControl (Spectre-compatible markup everywhere), FigletControl,
 LogViewer, SpectreRenderableControl, Chart, LineGraph, SparklineControl, BarGraph
 
 **Layout:** NavigationView (WinUI-inspired, responsive), TabControl,
@@ -364,7 +407,7 @@ terminates, so no TIFF decoder is linked into the library.
 **Selection:** ListControl, TableControl (virtual data, 10k+ rows, sort, filter,
 inline edit), TreeTableControl (nested rows, tree-aware sort and filter), TreeControl
 
-Full reference: [nickprotop.github.io/ConsoleEx/docfx/_site/CONTROLS.html](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html)
+Full reference: [nickprotop.github.io/ConsoleEx/docs/CONTROLS.html](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html)
 
 ---
 
@@ -374,7 +417,7 @@ Full reference: [nickprotop.github.io/ConsoleEx/docfx/_site/CONTROLS.html](https
 |---|---|
 | [Get Started](https://nickprotop.github.io/ConsoleEx/docs/BUILDERS.html) | Fluent builder API reference |
 | [Tutorials](https://nickprotop.github.io/ConsoleEx/docs/tutorials/README.html) | Three step-by-step tutorials |
-| [Controls](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html) | All 30+ controls |
+| [Controls](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html) | All 47 controls |
 | [Examples](https://nickprotop.github.io/ConsoleEx/docs/EXAMPLES.html) | 20+ runnable example projects |
 | [Alpha Blending](https://nickprotop.github.io/ConsoleEx/docs/ALPHA_BLENDING.html) | Transparent windows & TransparencyBrush |
 | [Rendering Pipeline](docs/RENDERING_PIPELINE.md) | The layers a frame passes through: DOM layout, compositor, buffers, driver |
