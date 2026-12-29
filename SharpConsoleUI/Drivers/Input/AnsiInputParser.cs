@@ -22,6 +22,8 @@ namespace SharpConsoleUI.Drivers.Input
 	/// </remarks>
 	internal class AnsiInputParser
 	{
+		private const int FirstModifierKey = 57441;
+		private const int LastModifierKey = 57454;
 		private const int MaxPendingBytes = 256;
 		private const int Utf8MaxBytes = 4;
 		private const int X10MouseByteCount = 3; // button, x, y
@@ -60,8 +62,7 @@ namespace SharpConsoleUI.Drivers.Input
 		/// </summary>
 		public bool ReportsFocus { get; init; }
 
-		// Once enabled, keep filtering late releases even after focus returns to an editor.
-		internal volatile bool ReportsKeyEvents;
+		internal KittyKeyboardReporting KeyboardReporting { get; } = new();
 
 		private static readonly byte[] PasteEnd = { 0x1b, (byte)'[', (byte)'2', (byte)'0', (byte)'1', (byte)'~' };
 
@@ -668,139 +669,169 @@ namespace SharpConsoleUI.Drivers.Input
 			return true;
 		}
 
+		private static readonly Dictionary<char, ConsoleKey> CsiKeys = new()
+		{
+			['A'] = ConsoleKey.UpArrow,
+			['B'] = ConsoleKey.DownArrow,
+			['C'] = ConsoleKey.RightArrow,
+			['D'] = ConsoleKey.LeftArrow,
+			['H'] = ConsoleKey.Home,
+			['F'] = ConsoleKey.End,
+			['E'] = ConsoleKey.Clear,
+			['P'] = ConsoleKey.F1,
+			['Q'] = ConsoleKey.F2,
+			['R'] = ConsoleKey.F3,
+			['S'] = ConsoleKey.F4,
+			['I'] = ConsoleKey.Tab,
+			['Z'] = ConsoleKey.Tab
+		};
+
 		private void DispatchCsi(char finalByte, List<InputEvent> events)
 		{
 			string raw = _csiParams.ToString();
-			string paramStr = WithoutSubParameters(raw);
-			if (ReportsKeyEvents && !_csiIsPrivate && !_csiIsSgr)
+			string parameters = WithoutSubParameters(raw);
+			if (TryDispatchTransition(finalByte, raw, parameters, events)) return;
+			if (TryDispatchReport(finalByte, raw, parameters, events)) return;
+			DispatchCsiKey(finalByte, parameters, events);
+		}
+
+		private bool CanReportKeyPhase(char finalByte, string raw)
+		{
+			if (!KeyboardReporting.Supported || _csiIsPrivate || _csiIsSgr) return false;
+			return HasKeyPhaseField(finalByte, raw);
+		}
+
+		private static bool HasKeyPhaseField(char finalByte, string raw) => finalByte == 'u' || raw.Contains(':');
+
+		private bool TryDispatchTransition(char finalByte, string raw, string parameters, List<InputEvent> events)
+		{
+			if (!CanReportKeyPhase(finalByte, raw)) return false;
+
+			// A release can arrive after focus has moved and the reporting mode has been popped.
+			var phase = ReadKeyPhase(raw);
+			if (finalByte != 'u' || !TryReadCodePoint(parameters, out int code))
+				return phase == KeyPhase.Up;
+
+			return TryDispatchActivation(code, phase, parameters, events);
+		}
+
+		private static bool TryReadCodePoint(string parameters, out int code)
+		{
+			int separator = parameters.IndexOf(';');
+			return int.TryParse(separator < 0 ? parameters.AsSpan() : parameters.AsSpan(0, separator), out code);
+		}
+
+		private static bool IsModifierKey(int code) => code is >= FirstModifierKey and <= LastModifierKey;
+
+		private static KeyPhase ReadKeyPhase(string raw)
+		{
+			// Kitty encodes the event type after the first colon of the modifiers field.
+			string? modifiers = raw.Split(';').ElementAtOrDefault(1);
+			string? action = modifiers?.Split(':').ElementAtOrDefault(1);
+			return action switch { "3" => KeyPhase.Up, "2" => KeyPhase.Repeat, _ => KeyPhase.Down };
+		}
+
+		private bool TracksActivation(int code, KeyPhase phase) =>
+			code is '\r' or ' ' && (KeyboardReporting.Enabled || phase == KeyPhase.Repeat);
+
+		private bool TryDispatchActivation(int code, KeyPhase phase, string parameters, List<InputEvent> events)
+		{
+			if (IsModifierKey(code)) return true;
+			if (!TracksActivation(code, phase)) return phase == KeyPhase.Up;
+
+			ParseModifiers(parameters, out _, out bool shift, out bool alt, out bool ctrl);
+			events.Add(KeyFromCodePoint(code, shift, alt, ctrl) with { Phase = phase });
+			return true;
+		}
+
+		private bool TryDispatchReport(char finalByte, string raw, string parameters, List<InputEvent> events)
+		{
+			if (_csiIsSgr && finalByte is 'M' or 'm')
 			{
-				var fields = raw.Split(';');
-				var action = fields.Length > 1 ? fields[1].Split(':').ElementAtOrDefault(1) : null;
-				if (finalByte == 'u' && int.TryParse(fields[0].Split(':')[0], out int code))
-				{
-					// Report-all includes standalone modifier transitions. They produce no text.
-					if (code is >= 57441 and <= 57454) return;
-					if (code is 13 or 32)
-					{
-						ParseModifiers(paramStr, out _, out bool shiftKey, out bool altKey, out bool ctrlKey);
-						var phase = action switch { "3" => KeyPhase.Up, "2" => KeyPhase.Repeat, _ => KeyPhase.Down };
-						events.Add(KeyFromCodePoint(code, shiftKey, altKey, ctrlKey) with { Phase = phase });
-						return;
-					}
-				}
-				// Other controls still receive ordinary presses and repeats, never a second press on key-up.
-				if (action == "3") return;
+				ParseSgrMouse(parameters, finalByte == 'M', events);
+				return true;
 			}
+			return TryDispatchTerminalReply(finalByte, raw, parameters, events);
+		}
 
-			// SGR mouse: ESC [ < params M/m
-			if (_csiIsSgr && (finalByte == 'M' || finalByte == 'm'))
-			{
-				ParseSgrMouse(paramStr, finalByte == 'M', events);
-				return;
-			}
+		private bool TryDispatchTerminalReply(char finalByte, string raw, string parameters, List<InputEvent> events)
+		{
+			// ESC [ row ; col R answers a cursor query. Bare ESC [ R and Ctrl+F3 remain keys.
+			if (finalByte == 'R' && IsCursorPositionReport(parameters)) return true;
+			if (!_csiIsPrivate) return TryDispatchFocus(finalByte, parameters, events);
 
-			// CURSOR POSITION REPORT — swallowed, never delivered.
-			//
-			// `ESC [ <row> ; <col> R` is the terminal ANSWERING a DSR query (ESC[6n), not a keystroke.
-			// It arrives on the input stream because that is where a terminal replies, so a parser
-			// that only knows CSI-R-means-F3 hands the app a function key nobody pressed — and any
-			// bytes it fails to consume get painted as text. Seen live: `R;3R 6;3R [46;3R` smeared
-			// across a transcript while TerminalCapabilities probed emoji widths (see its ReadDSRColumn).
-			//
-			// THE PARAMETERS TELL THEM APART. Real F3 is a bare `ESC [ R`; a report always carries the
-			// two numbers it exists to deliver. Requiring both — and requiring them numeric — keeps
-			// `ESC[R` and modified forms like `ESC[1;5R` (Ctrl+F3) working as keys.
-			if (finalByte == 'R' && IsCursorPositionReport(paramStr)) return;
+			DispatchPrivateReply(finalByte, raw, events);
+			return true;
+		}
 
-			if (_csiIsPrivate)
-			{
-				events.Add(new UnknownSequenceEvent(_pending.ToArray()));
-				return;
-			}
+		private bool IsKeyboardReply(char finalByte, string raw) =>
+			finalByte == 'u' && _pending.Count == raw.Length + "\x1b[?u".Length && _pending[2] == '?';
 
-			// FOCUS REPORT — only while asked for. A focus report has no parameters, which keeps
-			// Ctrl+Tab's `ESC [ 1;5 I` a key even then.
-			if (ReportsFocus && paramStr.Length == 0 && (finalByte == 'I' || finalByte == 'O'))
-			{
-				events.Add(new FocusInputEvent(finalByte == 'I'));
-				return;
-			}
+		private void DispatchPrivateReply(char finalByte, string raw, List<InputEvent> events)
+		{
+			if (IsKeyboardReply(finalByte, raw) && KeyboardReporting.AcceptReply(raw)) return;
+			events.Add(new UnknownSequenceEvent(_pending.ToArray()));
+		}
 
-			// Parse modifiers from CSI sequences like "1;5A" (Ctrl+Up)
-			ParseModifiers(paramStr, out string numericPart, out bool shift, out bool alt, out bool ctrl);
+		private bool IsFocusReport(char finalByte, string parameters) =>
+			ReportsFocus && parameters.Length == 0 && finalByte is 'I' or 'O';
 
+		private bool TryDispatchFocus(char finalByte, string parameters, List<InputEvent> events)
+		{
+			// Focus reports have no parameters. Ctrl+Tab (ESC [ 1;5 I) remains a key.
+			if (!IsFocusReport(finalByte, parameters)) return false;
+			events.Add(new FocusInputEvent(finalByte == 'I'));
+			return true;
+		}
+
+		private void DispatchCsiKey(char finalByte, string parameters, List<InputEvent> events)
+		{
 			switch (finalByte)
 			{
-				// Arrow keys
-				case 'A': events.Add(MakeKey(ConsoleKey.UpArrow, shift, alt, ctrl)); break;
-				case 'B': events.Add(MakeKey(ConsoleKey.DownArrow, shift, alt, ctrl)); break;
-				case 'C': events.Add(MakeKey(ConsoleKey.RightArrow, shift, alt, ctrl)); break;
-				case 'D': events.Add(MakeKey(ConsoleKey.LeftArrow, shift, alt, ctrl)); break;
-
-				// Navigation
-				case 'H': events.Add(MakeKey(ConsoleKey.Home, shift, alt, ctrl)); break;
-				case 'F': events.Add(MakeKey(ConsoleKey.End, shift, alt, ctrl)); break;
-				case 'E': events.Add(MakeKey(ConsoleKey.Clear, shift, alt, ctrl)); break;
-
-				// Function keys (CSI format)
-				case 'P': events.Add(MakeKey(ConsoleKey.F1, shift, alt, ctrl)); break;
-				case 'Q': events.Add(MakeKey(ConsoleKey.F2, shift, alt, ctrl)); break;
-				case 'R': events.Add(MakeKey(ConsoleKey.F3, shift, alt, ctrl)); break;
-				case 'S': events.Add(MakeKey(ConsoleKey.F4, shift, alt, ctrl)); break;
-
-				// Tab variants
-				case 'I': events.Add(new KeyInputEvent(new ConsoleKeyInfo('\t', ConsoleKey.Tab, shift, alt, ctrl))); break;
-				case 'Z': events.Add(new KeyInputEvent(new ConsoleKeyInfo('\t', ConsoleKey.Tab, true, alt, ctrl))); break; // Shift+Tab
-
-				// Tilde sequences: ESC [ <number> ~
-				case '~':
-					if (numericPart == "200")
-					{
-						_pasteBytes.Clear();
-						_state = State.Paste; // Parse loop must NOT overwrite this (positive-match reset only on CsiParam)
-						break;
-					}
-					// xterm modifyOtherKeys: ESC [ 27 ; <mod> ; <code> ~ — a modified key that has
-					// no control code of its own to arrive as. Three parameters, so a bare
-					// `ESC [ 27 ~` is untouched and still falls through below.
-					if (numericPart == "27" && TryModifyOtherKeys(paramStr, out var otherKey))
-					{
-						events.Add(otherKey);
-						break;
-					}
-					DispatchTilde(numericPart, shift, alt, ctrl, events);
-					break;
-
-				// win32-input-mode: ESC [ Vk ; Sc ; Uc ; Kd ; Cs ; Rc _ — the raw Windows console
-				// key record, which is the only form that still carries ControlKeyState once
-				// ENABLE_VIRTUAL_TERMINAL_INPUT has zeroed it on the legacy path (issue #95).
-				case '_':
-					DispatchWin32Input(paramStr, events);
-					break;
-
-				// Kitty / fixterms "CSI u": ESC [ <code> ; <mod> u, where <code> is the Unicode
-				// code point of the key. The modifier section is optional, and Kitty appends
-				// further sections (event type, associated text) that are ignored here.
-				case 'u':
-					DispatchCsiU(paramStr, events, _pending);
-					break;
-
-				// Legacy X10 mouse: CSI M <button> <x> <y> (3 raw bytes follow)
-				case 'M':
-					if (!_csiIsSgr && string.IsNullOrEmpty(paramStr))
-					{
-						_x10MouseIndex = 0;
-						_state = State.X10Mouse;
-						// Caller checks _state != CsiParam and skips cleanup
-						break;
-					}
-					events.Add(new UnknownSequenceEvent(_pending.ToArray()));
-					break;
-
-				default:
-					events.Add(new UnknownSequenceEvent(_pending.ToArray()));
-					break;
+				case '_': DispatchWin32Input(parameters, events); break;
+				case 'u': DispatchCsiU(parameters, events, _pending); break;
+				case '~': DispatchTildeSequence(parameters, events); break;
+				default: DispatchNamedKeyOrMouse(finalByte, parameters, events); break;
 			}
+		}
+
+		private void DispatchNamedKeyOrMouse(char finalByte, string parameters, List<InputEvent> events)
+		{
+			if (CsiKeys.TryGetValue(finalByte, out var key))
+			{
+				ParseModifiers(parameters, out _, out bool shift, out bool alt, out bool ctrl);
+				events.Add(MakeKey(key, shift || finalByte == 'Z', alt, ctrl));
+				return;
+			}
+			if (IsX10MouseStart(finalByte, parameters))
+			{
+				// Three raw bytes follow CSI M. The caller preserves the new parser state.
+				_x10MouseIndex = 0;
+				_state = State.X10Mouse;
+				return;
+			}
+			events.Add(new UnknownSequenceEvent(_pending.ToArray()));
+		}
+
+		private bool IsX10MouseStart(char finalByte, string parameters) =>
+			finalByte == 'M' && !_csiIsSgr && parameters.Length == 0;
+
+		private void DispatchTildeSequence(string parameters, List<InputEvent> events)
+		{
+			ParseModifiers(parameters, out string number, out bool shift, out bool alt, out bool ctrl);
+			if (number == "200")
+			{
+				_pasteBytes.Clear();
+				_state = State.Paste;
+				return;
+			}
+			// xterm modifyOtherKeys uses three parameters. A bare CSI 27 ~ still falls through.
+			if (number == "27" && TryModifyOtherKeys(parameters, out var otherKey))
+			{
+				events.Add(otherKey);
+				return;
+			}
+			DispatchTilde(number, shift, alt, ctrl, events);
 		}
 
 		private static void DispatchTilde(string numericPart, bool shift, bool alt, bool ctrl, List<InputEvent> events)
@@ -1390,8 +1421,14 @@ namespace SharpConsoleUI.Drivers.Input
 			if (parts.Length >= 2)
 				DecodeXtermModifier(parts[1], out shift, out alt, out ctrl);
 
+			// CSI u identifies the unshifted key. Preserve the physical key and modifiers,
+			// but supply the character a text control expects for e.g. Shift+A (97;2u).
+			if (shift) codePoint = ShiftedCodePoint(codePoint);
 			events.Add(KeyFromCodePoint(codePoint, shift, alt, ctrl));
 		}
+
+		private static int ShiftedCodePoint(int codePoint) =>
+			codePoint is >= 'a' and <= 'z' ? char.ToUpperInvariant((char)codePoint) : codePoint;
 
 		/// <summary>
 		/// Decodes the xterm modifier parameter: 1 is none, and the value above that is a bitmask of

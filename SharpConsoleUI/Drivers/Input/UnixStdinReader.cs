@@ -74,149 +74,158 @@ namespace SharpConsoleUI.Drivers.Input
 			Action<KeyInputEvent>? onTransition = null)
 		{
 			var buffer = new byte[ReadBufferSize];
-			KeyInputEvent? pendingRelease = null;
-
+			var dispatch = new InputDispatch(cancellationToken, onKey, onPaste, onFocus, onUnknown, onError,
+				onTransition, mouse => DispatchMouse(mouse, onMouse, continuousButtonPressedHandler));
 			try
-			{
-				ReadUntilStopped();
-				if (!cancellationToken.IsCancellationRequested)
-					FlushRelease();
-			}
-			finally
-			{
-				// What was typed may be a secret; it must not outlive the loop in this buffer.
-				Array.Clear(buffer);
-			}
-
-			void ReadUntilStopped()
 			{
 				while (WaitUntilReadable(cancellationToken))
 				{
-					int bytesRead;
-					try
-					{
-						bytesRead = _stdin.Read(buffer, 0, buffer.Length);
-					}
-					catch (OperationCanceledException)
-					{
-						break;
-					}
-					catch (ObjectDisposedException)
-					{
-						break;
-					}
-					catch (IOException)
-					{
-						break;
-					}
+					int bytesRead = ReadNext(buffer);
+					if (bytesRead <= 0) break;
 
-					if (bytesRead <= 0)
-						break;
+					dispatch.Deliver(_parser.Parse(buffer.AsSpan(), bytesRead));
+					ReadEscapeSequences(buffer, cancellationToken, dispatch);
+					if (dispatch.HasPendingRelease) WaitForRepeat(dispatch, cancellationToken);
+				}
 
-					Dispatch(_parser.Parse(buffer.AsSpan(), bytesRead));
+				dispatch.FlushRelease();
+			}
+			finally
+			{
+				// What was typed may be a secret. Clear it even on a failed read.
+				Array.Clear(buffer);
+			}
+		}
 
-					// ESC timeout: a trailing ESC may be the key or the start of a sequence, and only time
-					// tells. If nothing follows within the window it is flushed as the key. Without a
-					// readiness wait a ReadAsync is then still pending and will capture the next byte, so
-					// it must be awaited before the next synchronous Read rather than raced against it.
-					//
-					// A LOOP, NOT A SINGLE WAIT. The bytes that pending read captures can themselves end in
-					// an ESC. Handled once, that second ESC sat in the parser until some later key arrived:
-					// every other Escape press was delivered one key late, or never if it was the last.
-					//
-					// The PARSER says whether something is outstanding. Testing for a read of exactly one
-					// ESC byte missed an Escape that arrived in the same read as the key before it.
-					while (_parser.IsAwaitingFollowUp && !cancellationToken.IsCancellationRequested)
-					{
-						int moreBytes = 0;
-						try
-						{
-							moreBytes = ReadFollowUp(buffer, cancellationToken, () => Dispatch(_parser.Flush()));
-						}
-						catch (Exception)
-						{
-							// The stream closed or the reader was cancelled mid-wait; flushed below, and the
-							// next wait or read ends the loop.
-						}
+		private int ReadNext(byte[] buffer)
+		{
+			try { return _stdin.Read(buffer, 0, buffer.Length); }
+			catch (OperationCanceledException) { return 0; }
+			catch (ObjectDisposedException) { return 0; }
+			catch (IOException) { return 0; }
+		}
 
-						Dispatch(moreBytes > 0 ? _parser.Parse(buffer.AsSpan(), moreBytes) : _parser.Flush());
-					}
+		private void ReadEscapeSequences(byte[] buffer, CancellationToken token, InputDispatch dispatch)
+		{
+			// A follow-up read can itself end in ESC. Keep resolving it until the parser
+			// has a complete sequence or times out and delivers the standalone Escape.
+			while (_parser.IsAwaitingFollowUp && !token.IsCancellationRequested)
+			{
+				int count = ReadEscapeContinuation(buffer, token, dispatch);
+				dispatch.Deliver(count > 0 ? _parser.Parse(buffer.AsSpan(), count) : _parser.Flush());
+			}
+		}
 
-					// Konsole can emit a synthetic up immediately before each auto-repeat.
-					// Keep the pair together even if it straddles two reads from the PTY.
-					if (pendingRelease != null && !cancellationToken.IsCancellationRequested
-						&& (_waitForInput == null || !_waitForInput(20)))
-						FlushRelease();
+		private int ReadEscapeContinuation(byte[] buffer, CancellationToken token, InputDispatch dispatch)
+		{
+			try
+			{
+				return ReadFollowUp(buffer, token, () => dispatch.Deliver(_parser.Flush()));
+			}
+			catch (Exception)
+			{
+				// The stream closed or the reader was cancelled during the wait.
+				return 0;
+			}
+		}
+
+		private void WaitForRepeat(InputDispatch dispatch, CancellationToken token)
+		{
+			// Konsole can split the synthetic release and its repeat across two reads.
+			if (token.IsCancellationRequested) return;
+			if (_waitForInput == null || !_waitForInput(Configuration.ControlDefaults.KeyRepeatPairTimeoutMs))
+				dispatch.FlushRelease();
+		}
+
+		private void DispatchMouse(MouseInputEvent mouse, Action<List<MouseFlags>, Point> onMouse,
+			Action<MouseFlags, Point> continuousButtonPressedHandler)
+		{
+			var flags = ProcessMouseEvent(mouse.Flags, mouse.Position, onMouse, continuousButtonPressedHandler);
+			if (flags is { Count: > 0 }) onMouse(flags, mouse.Position);
+		}
+
+		// Pending releases belong to one read loop, even if the same reader is used again.
+		private sealed class InputDispatch(
+			CancellationToken token,
+			Action<ConsoleKeyInfo> onKey,
+			Action<string> onPaste,
+			Action<bool>? onFocus,
+			Action<byte[]>? onUnknown,
+			Action<Exception>? onError,
+			Action<KeyInputEvent>? onTransition,
+			Action<MouseInputEvent> onMouse)
+		{
+			private KeyInputEvent? _pendingRelease;
+			internal bool HasPendingRelease => _pendingRelease != null;
+
+			/// <summary>Delivers a parsed batch in arrival order, retaining a possible Konsole release.</summary>
+			/// <remarks>Use after each read or parser timeout. Cancellation stops delivery immediately.</remarks>
+			/// <param name="events">The parser output in stream order, including any mouse or paste events.</param>
+			internal void Deliver(List<InputEvent> events)
+			{
+				foreach (var input in events)
+				{
+					if (token.IsCancellationRequested) break;
+					DeliverNext(input);
 				}
 			}
 
-			void FlushRelease()
+			private void DeliverNext(InputEvent input)
 			{
-				if (pendingRelease is not { } release) return;
-				pendingRelease = null;
-				try { DispatchOne(release); }
+				if (IsPairedRepeat(input)) _pendingRelease = null;
+				else FlushRelease();
+
+				if (input is KeyInputEvent { Phase: KeyPhase.Up } release)
+					_pendingRelease = release;
+				else
+					DispatchOne(input);
+			}
+
+			private bool IsPairedRepeat(InputEvent input) =>
+				input is KeyInputEvent { Phase: KeyPhase.Repeat } repeat &&
+				_pendingRelease?.KeyInfo.Key == repeat.KeyInfo.Key;
+
+			/// <summary>Delivers the buffered release unless the reader has stopped.</summary>
+			/// <remarks>Flush before an unrelated event, after the repeat timeout or at end of input.</remarks>
+			internal void FlushRelease()
+			{
+				if (_pendingRelease is not { } release || token.IsCancellationRequested) return;
+				_pendingRelease = null;
+				DispatchOne(release);
+			}
+
+			private void DispatchOne(InputEvent input)
+			{
+				// A failing application handler must not stop the only thread reading stdin.
+				try { Route(input); }
 				catch (Exception ex) { onError?.Invoke(ex); }
 			}
 
-			void Dispatch(List<InputEvent> events)
+			private void Route(InputEvent input)
 			{
-				foreach (var evt in events)
+				switch (input)
 				{
-					if (cancellationToken.IsCancellationRequested)
-						break;
-
-					// An application's handler runs under some of these. One that throws costs its own
-					// event, not every keystroke after it: this thread is the only one reading stdin.
-					try
-					{
-						if (evt is KeyInputEvent { Phase: KeyPhase.Repeat } repeat
-							&& pendingRelease?.KeyInfo.Key == repeat.KeyInfo.Key)
-							pendingRelease = null;
-						else
-							FlushRelease();
-
-						if (evt is KeyInputEvent { Phase: KeyPhase.Up } up)
-							pendingRelease = up;
-						else
-							DispatchOne(evt);
-					}
-					catch (Exception ex)
-					{
-						onError?.Invoke(ex);
-					}
+					case KeyInputEvent key: DispatchKey(key); break;
+					case MouseInputEvent mouse: onMouse(mouse); break;
+					case PasteInputEvent paste: onPaste(paste.Text); break;
+					default: DispatchReport(input); break;
 				}
 			}
 
-			void DispatchOne(InputEvent evt)
+			private void DispatchKey(KeyInputEvent key)
 			{
-				switch (evt)
+				if (key.Phase != KeyPhase.Legacy && onTransition != null)
+					onTransition(key);
+				else if (key.Phase != KeyPhase.Up)
+					onKey(key.KeyInfo);
+			}
+
+			private void DispatchReport(InputEvent input)
+			{
+				switch (input)
 				{
-					case KeyInputEvent keyEvt:
-						if (keyEvt.Phase != KeyPhase.Legacy && onTransition != null)
-							onTransition(keyEvt);
-						else if (keyEvt.Phase != KeyPhase.Up)
-							onKey(keyEvt.KeyInfo);
-						break;
-
-					case PasteInputEvent pasteEvt:
-						onPaste(pasteEvt.Text);
-						break;
-
-					case FocusInputEvent focusEvt:
-						onFocus?.Invoke(focusEvt.Focused);
-						break;
-
-					case MouseInputEvent mouseEvt:
-						var flags = ProcessMouseEvent(
-							mouseEvt.Flags, mouseEvt.Position,
-							onMouse, continuousButtonPressedHandler);
-						if (flags != null && flags.Count > 0)
-							onMouse(flags, mouseEvt.Position);
-						break;
-
-					case UnknownSequenceEvent unknownEvt:
-						onUnknown?.Invoke(unknownEvt.Data);
-						break;
+					case FocusInputEvent focus when onFocus != null: onFocus(focus.Focused); break;
+					case UnknownSequenceEvent unknown when onUnknown != null: onUnknown(unknown.Data); break;
 				}
 			}
 		}
