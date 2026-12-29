@@ -725,210 +725,198 @@ namespace SharpConsoleUI.Windows
 		/// <summary>
 		/// Processes keyboard input for the window and its controls.
 		/// </summary>
+		/// <remarks>Use for standalone presses when no physical release is available.</remarks>
 		/// <param name="key">The key information to process.</param>
 		/// <returns>True if the input was handled; otherwise false.</returns>
-		public bool ProcessInput(ConsoleKeyInfo key)
+		public bool ProcessInput(ConsoleKeyInfo key) => ProcessInput(key, reportsRelease: false);
+
+		/// <summary>Dispatches a key while preserving the availability of its release.</summary>
+		/// <remarks>Use the public overload for synthetic input that has no matching release.</remarks>
+		/// <param name="key">The press to route through preview, focused control and bubbling.</param>
+		/// <param name="reportsRelease">True when the driver identified a physical key-down.</param>
+		internal bool ProcessInput(ConsoleKeyInfo key, bool reportsRelease)
 		{
 			lock (_window._lock)
 			{
-				bool contentKeyHandled = false;
-				bool windowHandled = false;
-
-				// PreviewKeyPressed fires before any control sees the key.
-				// If a handler marks it handled, skip control processing entirely.
-				bool previewHandled = _window.OnPreviewKeyPressed(key);
-				if (previewHandled)
+				if (_window.OnPreviewKeyPressed(key) || TryCopySelection(key) || TryPaste(key))
 					return true;
 
-				// Window-level copy: the configured shortcut copies the active text selection
-				// (plain text) if any selectable control owns one. Controls implementing
-				// ICopyableControl can customize the key/modifiers or disable the shortcut; other
-				// selectable controls (e.g. MultilineEdit) keep the default Ctrl+C behavior.
-				if (_window.SelectionManager.HasSelection)
+				return DispatchWindowKey(key, reportsRelease);
+			}
+		}
+
+		private bool TryCopySelection(ConsoleKeyInfo key)
+		{
+			if (!_window.SelectionManager.HasSelection) return false;
+			if (_window.SelectionManager.ActiveSelection is ICopyableControl copyable)
+				return TryCopyFromControl(copyable, key);
+			return TryCopyPlainText(key);
+		}
+
+		private bool TryCopyPlainText(ConsoleKeyInfo key)
+		{
+			if (!IsControlKey(key, ConsoleKey.C)) return false;
+
+			using var scope = new Core.UiCallbackScope(_window._windowSystem, "Copy: SetText(selection)");
+			Helpers.ClipboardHelper.SetText(_window.SelectionManager.GetSelectedText() ?? string.Empty);
+			return true;
+		}
+
+		private bool TryCopyFromControl(ICopyableControl control, ConsoleKeyInfo key)
+		{
+			if (!control.CopyEnabled || key.Key != control.CopyKey || key.Modifiers != control.CopyModifiers)
+				return false;
+
+			using var scope = new Core.UiCallbackScope(_window._windowSystem, "Copy: CopySelectionToClipboard");
+			control.CopySelectionToClipboard();
+			return true;
+		}
+
+		private static bool IsControlKey(ConsoleKeyInfo key, ConsoleKey letter) =>
+			key.Key == letter && key.Modifiers.HasFlag(ConsoleModifiers.Control);
+
+		private bool TryPaste(ConsoleKeyInfo key)
+		{
+			if (!IsControlKey(key, ConsoleKey.V)) return false;
+			if (_window.FocusManager.FocusedControl is not IPasteTarget target) return false;
+
+			// Bound the wait for the OS clipboard tool and identify it in the watchdog log (#42).
+			using var scope = new Core.UiCallbackScope(_window._windowSystem, "Paste: GetTextWithTimeout+Paste");
+			target.Paste(Helpers.ClipboardHelper.GetTextWithTimeout() ?? string.Empty);
+			return true;
+		}
+
+		private bool DispatchWindowKey(ConsoleKeyInfo key, bool reportsRelease)
+		{
+			bool handled = false;
+			if (HasActiveInteractiveContent(out var control))
+			{
+				// Include ancestor handlers in the focused control's watchdog scope.
+				using var scope = new Core.UiCallbackScope(
+					_window._windowSystem, _window, control as IWindowControl, Core.UiOp.Key);
+				if (key.Key == ConsoleKey.Tab)
 				{
-					var active = _window.SelectionManager.ActiveSelection;
-					if (active is Controls.ICopyableControl copyable)
-					{
-						if (copyable.CopyEnabled
-							&& key.Key == copyable.CopyKey
-							&& key.Modifiers == copyable.CopyModifiers)
-						{
-							// Breadcrumb the copy so a stall here is named in the watchdog log (issue #42).
-							using var _copyScope = new Core.UiCallbackScope(_window._windowSystem, "Copy: CopySelectionToClipboard");
-							copyable.CopySelectionToClipboard();
-							return true;
-						}
-					}
-					else if (key.Key == ConsoleKey.C && key.Modifiers.HasFlag(ConsoleModifiers.Control))
-					{
-						using var _copyScope = new Core.UiCallbackScope(_window._windowSystem, "Copy: SetText(selection)");
-						Helpers.ClipboardHelper.SetText(_window.SelectionManager.GetSelectedText() ?? string.Empty);
-						return true;
-					}
+					HandleTab(control!, key);
+					return true;
 				}
+				handled = _window.FocusManager.ProcessKey(control!, key, reportsRelease) || BubbleKey(control!, key);
+			}
 
-				// Window-level paste: Ctrl+V routes to the focused control if it accepts paste,
-				// reading the clipboard (local-session source). Bracketed paste uses ProcessPaste
-				// directly. Only intercept when the focused control is an IPasteTarget.
-				if (key.Key == ConsoleKey.V && key.Modifiers.HasFlag(ConsoleModifiers.Control))
+			return FinishWindowKey(key, handled);
+		}
+
+		private void HandleTab(IInteractiveControl control, ConsoleKeyInfo key)
+		{
+			if (TryControlTab(control, key)) return;
+
+			var focus = _window.FocusManager;
+			if (focus.FocusedControl == null && control is IFocusableControl legacy)
+				focus.SetFocus(legacy, FocusReason.Programmatic);
+
+			focus.MoveFocus(backward: key.Modifiers.HasFlag(ConsoleModifiers.Shift));
+			RevealFocusedControl();
+		}
+
+		private bool TryControlTab(IInteractiveControl control, ConsoleKeyInfo key)
+		{
+			if (!control.WantsTabKey) return false;
+			var before = _window.FocusManager.FocusedControl;
+			if (!control.ProcessKey(key)) return false;
+			if (!ReferenceEquals(before, _window.FocusManager.FocusedControl)) RevealFocusedControl();
+			return true;
+		}
+
+		private bool BubbleKey(IInteractiveControl control, ConsoleKeyInfo key)
+		{
+			if (control is not IWindowControl leaf) return false;
+			var ancestor = Core.FocusManager.ResolveParentWindowControl(leaf);
+			_window.IsBubblingKey = true;
+			try
+			{
+				while (ancestor != null)
 				{
-					if (_window.FocusManager.FocusedControl is Controls.IPasteTarget pasteTarget)
-					{
-						// Read with a timeout so a slow OS clipboard tool (Unix xclip/wl-paste/pbpaste) can never
-						// stall the UI thread on Ctrl+V (issue #42: the Windows powershell read did exactly that).
-						using var _pasteScope = new Core.UiCallbackScope(_window._windowSystem, "Paste: GetTextWithTimeout+Paste");
-						pasteTarget.Paste(Helpers.ClipboardHelper.GetTextWithTimeout() ?? string.Empty);
-						return true;
-					}
+					if (TryAncestorKey(ancestor, key)) return true;
+					ancestor = Core.FocusManager.ResolveParentWindowControl(ancestor);
 				}
+				return false;
+			}
+			finally
+			{
+				_window.IsBubblingKey = false;
+			}
+		}
 
-				if (HasActiveInteractiveContent(out var activeInteractiveContent))
-				{
-					// Watchdog breadcrumb: name the window + focused control while its key handler
-					// (and any ancestor bubbling) runs, so a stall here is reported in BlockedIn.
-					using var _keyScope = new Core.UiCallbackScope(
-						_window._windowSystem, _window, activeInteractiveContent as IWindowControl, Core.UiOp.Key);
+		private static bool TryAncestorKey(IWindowControl ancestor, ConsoleKeyInfo key) =>
+			ancestor is IInteractiveControl { IsEnabled: true } parent && parent.ProcessKey(key);
 
-					// Intercept Tab/Shift+Tab — route to FocusManager unless the
-					// control wants Tab (e.g. editor in edit mode for indent/dedent).
-					if (key.Key == ConsoleKey.Tab)
-					{
-						// Let the control handle Tab if it opts in via WantsTabKey
-						if (activeInteractiveContent is Controls.IInteractiveControl tabControl
-							&& tabControl.WantsTabKey)
-						{
-							var before = _window.FocusManager.FocusedControl;
-							if (tabControl.ProcessKey(key))
-							{
-								// Control consumed Tab, perhaps to move the focus among its own children
-								if (!ReferenceEquals(before, _window.FocusManager.FocusedControl)) RevealFocusedControl();
-								return true;
-							}
-						}
+		private bool FinishWindowKey(ConsoleKeyInfo key, bool controlHandled)
+		{
+			bool handled = controlHandled || TryWindowNavigation(key);
+			// Notify the window even when a control or navigation already handled the key.
+			return _window.OnKeyPressed(key, handled) || handled;
+		}
 
-						// Control didn't want/consume Tab — route to focus traversal
-						if (_window.FocusManager.FocusedControl == null
-							&& activeInteractiveContent is IFocusableControl legacyFocused)
-						{
-							_window.FocusManager.SetFocus(legacyFocused, Controls.FocusReason.Programmatic);
-						}
-						_window.FocusManager.MoveFocus(backward: key.Modifiers.HasFlag(ConsoleModifiers.Shift));
-						RevealFocusedControl();
-						return true;
-					}
+		private bool TryWindowNavigation(ConsoleKeyInfo key)
+		{
+			if (key.Key == ConsoleKey.Tab)
+			{
+				SwitchFocus(key.Modifiers.HasFlag(ConsoleModifiers.Shift));
+				return true;
+			}
+			if (key.Key == ConsoleKey.Escape && _window.FocusManager.FocusedControl is { } focused)
+			{
+				// Tab after Escape can restore this control.
+				_escapedFromControl = focused as IInteractiveControl;
+				_window.FocusManager.SetFocus(null, FocusReason.Programmatic);
+				return true;
+			}
+			return TryScroll(key);
+		}
 
-					contentKeyHandled = activeInteractiveContent!.ProcessKey(key);
+		private bool TryScroll(ConsoleKeyInfo key)
+		{
+			bool scrolled = key.Modifiers switch
+			{
+				ConsoleModifiers.None => TryScrollUnmodified(key.Key),
+				ConsoleModifiers.Control => TryScrollEdge(key.Key),
+				_ => false
+			};
+			if (scrolled) _window.Invalidate(Invalidation.Relayout);
+			return scrolled;
+		}
 
-					// Bubble unhandled keys up the visual tree to ancestor containers.
-					// Standard UI framework behavior: events propagate from leaf to root.
-					if (!contentKeyHandled && activeInteractiveContent is IWindowControl leafWc)
-					{
-						IWindowControl? ancestor = Core.FocusManager.ResolveParentWindowControl(leafWc);
-						_window.IsBubblingKey = true;
-						try
-						{
-							while (ancestor != null && !contentKeyHandled)
-							{
-								if (ancestor is Controls.IInteractiveControl parentIc && parentIc.IsEnabled)
-									contentKeyHandled = parentIc.ProcessKey(key);
-								ancestor = Core.FocusManager.ResolveParentWindowControl(ancestor);
-							}
-						}
-						finally
-						{
-							_window.IsBubblingKey = false;
-						}
-					}
-				}
-				else
-				{
-				}
+		private bool TryScrollUnmodified(ConsoleKey key) => key switch
+		{
+			ConsoleKey.UpArrow => ScrollBy(-1),
+			ConsoleKey.DownArrow => ScrollBy(1),
+			_ => TryScrollPage(key) || TryScrollEdge(key)
+		};
 
-				// Continue with key handling only if not handled by the focused interactive content
-				if (!contentKeyHandled)
-				{
-					if (key.Key == ConsoleKey.Tab && key.Modifiers.HasFlag(ConsoleModifiers.Shift))
-					{
-						SwitchFocus(true); // Pass true to indicate backward focus switch
-						windowHandled = true;
-					}
-					else if (key.Key == ConsoleKey.Tab)
-					{
-						SwitchFocus(false); // Pass false to indicate forward focus switch
-						windowHandled = true;
-					}
-					else if (key.Key == ConsoleKey.Escape && _window.FocusManager.FocusedControl != null)
-					{
-						// Escape unfocuses the current control (for regular controls, not inside ScrollablePanel
-						// which handles Escape internally via ProcessKey returning contentKeyHandled=true)
-						var currentFocused = _window.FocusManager.FocusedControl;
-						// Save before ClearFocus so Tab after Escape can restore
-						_escapedFromControl = currentFocused as Controls.IInteractiveControl;
-						_window.FocusManager.SetFocus(null, Controls.FocusReason.Programmatic);
-						windowHandled = true;
-					}
-					else
-					{
-						switch (key.Key)
-						{
-							case ConsoleKey.UpArrow:
-								if (key.Modifiers != ConsoleModifiers.None) break;
-								_window._renderer?.ScrollBy(-1);
-								_window.Invalidate(Invalidation.Relayout);
-								windowHandled = true;
-								break;
+		private bool ScrollBy(int delta)
+		{
+			_window._renderer?.ScrollBy(delta);
+			return true;
+		}
 
-							case ConsoleKey.DownArrow:
-								if (key.Modifiers != ConsoleModifiers.None) break;
-								_window._renderer?.ScrollBy(1);
-								_window.Invalidate(Invalidation.Relayout);
-								windowHandled = true;
-								break;
+		private bool TryScrollPage(ConsoleKey key)
+		{
+			if (_window._renderer is not { } renderer) return false;
+			switch (key)
+			{
+				case ConsoleKey.PageUp: renderer.PageUp(); return true;
+				case ConsoleKey.PageDown: renderer.PageDown(); return true;
+				default: return false;
+			}
+		}
 
-							case ConsoleKey.PageUp:
-								if (key.Modifiers != ConsoleModifiers.None) break;
-								if (_window._renderer != null)
-								{
-									_window._renderer.PageUp();
-									_window.Invalidate(Invalidation.Relayout);
-									windowHandled = true;
-								}
-								break;
-
-							case ConsoleKey.PageDown:
-								if (key.Modifiers != ConsoleModifiers.None) break;
-								if (_window._renderer != null)
-								{
-									_window._renderer.PageDown();
-									_window.Invalidate(Invalidation.Relayout);
-									windowHandled = true;
-								}
-								break;
-
-							case ConsoleKey.Home:
-								if ((key.Modifiers == ConsoleModifiers.None || key.Modifiers == ConsoleModifiers.Control) && _window._renderer != null)
-								{
-									_window._renderer.ScrollToTop();
-									_window.Invalidate(Invalidation.Relayout);
-									windowHandled = true;
-								}
-								break;
-
-							case ConsoleKey.End:
-								if ((key.Modifiers == ConsoleModifiers.None || key.Modifiers == ConsoleModifiers.Control) && _window._renderer != null)
-								{
-									_window._renderer.ScrollToBottom();
-									_window.Invalidate(Invalidation.Relayout);
-									windowHandled = true;
-								}
-								break;
-						}
-					}
-				}
-
-				var handled = _window.OnKeyPressed(key, contentKeyHandled || windowHandled);
-
-				return (handled || contentKeyHandled || windowHandled);
+		private bool TryScrollEdge(ConsoleKey key)
+		{
+			if (_window._renderer is not { } renderer) return false;
+			switch (key)
+			{
+				case ConsoleKey.Home: renderer.ScrollToTop(); return true;
+				case ConsoleKey.End: renderer.ScrollToBottom(); return true;
+				default: return false;
 			}
 		}
 
