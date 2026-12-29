@@ -193,6 +193,125 @@ public class ControlDrawingTests : ControlAuditBase
 		Assert.Equal(1, clicks);
 	}
 
+	private string ButtonStyle(int x = 1)
+	{
+		Render();
+		return Driver.CaptureComposed()!.GetBack(x, 0).AnsiEscape;
+	}
+
+	/// <summary>Checks that a focused button distinguishes hover, press and release on screen.</summary>
+	/// <remarks>Render after each input without forcing a relayout to catch missing repaints.</remarks>
+	[Fact]
+	public void ButtonRepaintsForHoverAndPressWithoutClickingUntilRelease()
+	{
+		var button = new ButtonControl { Text = "Go", Width = 12 };
+		int clicks = 0;
+		button.Click += (_, _) => clicks++;
+		Show(button);
+		var focused = ButtonStyle();
+		Mouse(1, 0, MouseFlags.ReportMousePosition);
+		var hovered = ButtonStyle();
+		Assert.NotEqual(focused, hovered);
+
+		Press(1, 0);
+		var pressed = ButtonStyle();
+		Assert.NotEqual(hovered, pressed);
+		Assert.NotEqual(focused, pressed);
+		Assert.Equal(0, clicks);
+		Release(1, 0);
+		Assert.Equal(1, clicks);
+		Assert.Equal(hovered, ButtonStyle());
+		Mouse(20, 0, MouseFlags.ReportMousePosition);
+		Assert.Equal(focused, ButtonStyle());
+	}
+
+	private sealed class CustomMouseButton : ButtonControl
+	{
+		/// <inheritdoc/>
+		protected override bool UseNativeMouseFeedback => false;
+	}
+
+	/// <summary>Checks that a derived button can keep its own colours and still receive clicks.</summary>
+	/// <remarks>Exercise both a held press and a quick click to cover both feedback paths.</remarks>
+	[Fact]
+	public void CustomMouseFeedbackPreservesFaceAndClickDelivery()
+	{
+		var button = new CustomMouseButton { Text = "Go", Width = 12 };
+		int clicks = 0;
+		button.Click += (_, _) => clicks++;
+		Show(button);
+		var original = ButtonStyle();
+		Mouse(1, 0, MouseFlags.ReportMousePosition);
+		Assert.Equal(original, ButtonStyle());
+		Press(1, 0);
+		Assert.Equal(original, ButtonStyle());
+		Release(1, 0);
+		Assert.Equal(1, clicks);
+		Click(1, 0);
+		Assert.Equal(original, ButtonStyle());
+		Assert.Equal(2, clicks);
+	}
+
+	/// <summary>Checks that a complete click between frames still gives feedback immediately.</summary>
+	/// <remarks>Advance the animation clock without sleeping to verify that the hover colour returns.</remarks>
+	[Fact]
+	public void ButtonQuickClickIsVisibleWithoutDelayingTheAction()
+	{
+		var button = new ButtonControl { Text = "Go", Width = 12 };
+		int clicks = 0;
+		button.Click += (_, _) => clicks++;
+		Show(button);
+		Mouse(1, 0, MouseFlags.ReportMousePosition);
+		var hovered = ButtonStyle();
+		Click(1, 0);
+		Assert.Equal(1, clicks);
+		Assert.NotEqual(hovered, ButtonStyle());
+		Tick(5);
+		Assert.Equal(hovered, ButtonStyle());
+		Assert.Equal(1, clicks);
+	}
+
+	/// <summary>Checks that a captured drag outside the button removes the pressed appearance.</summary>
+	/// <remarks>Release outside and move back to catch stuck hover or an accidental activation.</remarks>
+	[Fact]
+	public void ButtonDragOutsideCancelsVisualFeedbackAndClick()
+	{
+		var button = new ButtonControl { Text = "Go", Width = 12 };
+		int clicks = 0;
+		button.Click += (_, _) => clicks++;
+		Show(button);
+		var focused = ButtonStyle();
+		Press(1, 0);
+		Assert.NotEqual(focused, ButtonStyle());
+		Drag(20, 0);
+		Assert.Equal(focused, ButtonStyle());
+		Release(20, 0);
+		Assert.Equal(focused, ButtonStyle());
+		Assert.Equal(0, clicks);
+		Mouse(1, 0, MouseFlags.ReportMousePosition);
+		Assert.NotEqual(focused, ButtonStyle());
+	}
+
+	/// <summary>Checks that hovering does not move focus or leave a disabled button highlighted.</summary>
+	/// <remarks>Re-enable the button after the pointer has left while mouse input was disabled.</remarks>
+	[Fact]
+	public void ButtonHoverPreservesFocusAndClearsWhenDisabled()
+	{
+		var button = new ButtonControl { Text = "Go", Width = 12 };
+		Show(button);
+		Window.FocusManager.SetFocus(null, FocusReason.Keyboard);
+		var normal = ButtonStyle();
+		Mouse(1, 0, MouseFlags.ReportMousePosition);
+		Assert.NotEqual(normal, ButtonStyle());
+		Assert.False(button.HasFocus);
+		button.IsEnabled = false;
+		var disabled = ButtonStyle();
+		Mouse(20, 0, MouseFlags.ReportMousePosition);
+		Assert.Equal(disabled, ButtonStyle());
+		button.IsEnabled = true;
+		Assert.Equal(normal, ButtonStyle());
+	}
+
 	[Fact]
 	public void TextRemovedDuringADragStopsScrolling()
 	{
