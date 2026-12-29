@@ -75,6 +75,10 @@ Set `window.FocusManager.TrackKeyRelease = true` on each window that needs it.
 The default is off. A control opts in separately with `IInteractiveControl.WantsKeyRelease`.
 Global shortcuts and `PreviewKeyPressed` still get first refusal.
 
+Run `dotnet run --project Examples/KeyRelease` from the repository root to try the
+[KeyRelease example](../Examples/KeyRelease/README.md). Hold Enter or Space and watch
+the counter advance once when you release the key.
+
 The example below defers a button click only when the focus manager has armed this
 specific press. The button can also use that condition to draw a pressed state.
 
