@@ -80,13 +80,44 @@ window.AddControl(button);
 | **Tab** | Move focus to next control |
 | **Shift+Tab** | Move focus to previous control |
 
+By default, Enter and Space click the button immediately. To wait for key release on
+terminals that support it, enable tracking on the window that contains the button.
+
+```csharp
+window.FocusManager.TrackKeyRelease = true;
+```
+
+The focused button reverses its colours while you hold Enter or Space. Releasing the
+key fires one click, even when the key repeats. Moving focus, disabling the button or
+turning tracking off cancels the press. Terminals without release reports keep the
+immediate behaviour. Mouse clicks work the same way with or without tracking.
+
+Run `dotnet run --project Examples/NavigationViewDemo` from the repository root.
+Select **Buttons & Inputs** and press **Tab** to focus **Primary Action**. Watch
+the click counters as you hold and release a key. Try pressing **Tab** while holding
+the key to move to **Secondary** without clicking either button.
+
 ## Mouse Support
 
 | Action | Result |
 |--------|--------|
-| **Left Click** | Click button and fire OnClick event |
-| **Click** | Give button keyboard focus |
-| **Hover** | Visual highlight (if supported) |
+| **Hover** | Tint the button and show a hand pointer without moving keyboard focus |
+| **Press and hold** | Focus the button and reverse its colours while the pointer is over it |
+| **Release at the press position** | Fire one click and return to the hover colour |
+| **Drag outside and release** | Clear the highlight without firing a click |
+
+Hover requires a terminal that reports pointer movement. On terminals that support
+[OSC 22](../DRIVERS.md#title-pointer-and-other-terminal-writes), the hand appears over
+the enabled button, stays during a press and returns to the default pointer outside
+the button. The margins keep the default pointer. Other terminals still show the tint.
+
+If a click starts and ends between frames, the button briefly shows the pressed
+colours without delaying the click handler. Mouse feedback works independently of
+keyboard release tracking.
+
+If a derived button already draws its own hover and press states and manages the
+pointer, add `protected override bool UseNativeMouseFeedback => false;` to the class.
+The base button still handles hit testing, focus and click delivery.
 
 ## Visual States
 
@@ -95,7 +126,8 @@ Buttons have different appearances based on state:
 - **Normal**: Default appearance
 - **Focused**: Highlighted when has keyboard focus
 - **Disabled**: Dimmed appearance when `IsEnabled = false`
-- **Pressed**: Visual feedback during click (brief)
+- **Hovered**: Highlighted background under the pointer
+- **Pressed**: Reversed colours while holding the left mouse button or a tracked Enter or Space
 
 ## Examples
 

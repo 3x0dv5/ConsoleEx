@@ -80,7 +80,7 @@ sealed class ReleaseButton : ButtonControl, IInteractiveControl
 	private readonly Window _window;
 
 	/// <summary>Creates a button that waits for key release when the terminal reports it.</summary>
-	/// <remarks>Use with a window that tracks release. Use a standard button for immediate activation.</remarks>
+	/// <remarks>Use this custom button for the amber face and narrower border. Native buttons reverse their colours.</remarks>
 	/// <param name="window">The owning window whose focus manager tracks the key press.</param>
 	internal ReleaseButton(Window window)
 	{
