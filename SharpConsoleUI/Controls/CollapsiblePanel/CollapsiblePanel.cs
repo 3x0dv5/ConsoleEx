@@ -29,7 +29,7 @@ namespace SharpConsoleUI.Controls
 	/// keyboard activation, and the optional height animation are implemented in companion
 	/// partials added by later tasks.
 	/// </remarks>
-	public partial class CollapsiblePanel : BaseControl, IContainer, IContainerControl, IControlHost, IMouseAwareControl, IInteractiveControl, IFocusableControl, IFocusableContainerWithHeader, ILogicalCursorProvider, IColorRoleableControl, Parsing.MarkupSpinnerClock.IInlineSpinnerHost
+	public partial class CollapsiblePanel : BaseControl, IContainer, IBackgroundFiller, IContainerControl, IControlHost, IMouseAwareControl, IInteractiveControl, IFocusableControl, IFocusableContainerWithHeader, ILogicalCursorProvider, IColorRoleableControl, Parsing.MarkupSpinnerClock.IInlineSpinnerHost, IDisposesChildrenOnRemove
 	{
 
 		#region ColorRole
@@ -539,6 +539,12 @@ namespace SharpConsoleUI.Controls
 
 		#endregion
 
+		/// <summary>
+		/// Gets or sets whether removing this container from its window or parent also disposes everything
+		/// inside it, nested containers included. By default its children stay in it, alive.
+		/// </summary>
+		public bool DisposeChildrenOnRemove { get; set; }
+
 		/// <inheritdoc/>
 		protected override void OnDisposing()
 		{
@@ -645,6 +651,8 @@ namespace SharpConsoleUI.Controls
 				return;
 			}
 
+			FillBorderlessBody(buffer, bounds, clipRect, fg);
+
 			if (!EffectiveShowHeader)
 				return; // borderless headerless panel: body is painted by the layout engine
 
@@ -706,6 +714,23 @@ namespace SharpConsoleUI.Controls
 			return _borderColorValue
 				?? ColorResolver.ColorRoleBorder(ColorRole, Container, Outline, state, mode: ColorRoleMode)
 				?? foregroundFallback;
+		}
+
+		/// <summary>
+		/// Fills the area under the header with the panel's own color. The header row is painted on its own,
+		/// and the bordered style fills its body together with the border.
+		/// </summary>
+		private void FillBorderlessBody(CharacterBuffer buffer, LayoutRect bounds, LayoutRect clipRect, Color fg)
+		{
+			if (!ShowsBody) return;
+			int top = bounds.Y + Margin.Top + HeaderHeight;
+			var body = new LayoutRect(
+				bounds.X + Margin.Left,
+				top,
+				Math.Max(0, bounds.Width - Margin.Left - Margin.Right),
+				Math.Max(0, bounds.Bottom - Margin.Bottom - top)).Intersect(clipRect);
+			if (body.Width > 0 && body.Height > 0)
+				ControlRenderingHelpers.FillRect(buffer, body, fg, BackgroundColor);
 		}
 
 		private static int HorizontalOffset(int contentWidth, int available, HorizontalAlignment align)

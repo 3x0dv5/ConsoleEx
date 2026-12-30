@@ -61,19 +61,12 @@ public class FocusManager
 	/// <param name="reportsRelease">True for a driver-reported press that has a release phase.</param>
 	internal bool ProcessKey(IInteractiveControl control, ConsoleKeyInfo key, bool reportsRelease)
 	{
-		if (!reportsRelease || !CanTrackPress(control, key.Key))
+		if (!reportsRelease || key.Key is not (ConsoleKey.Enter or ConsoleKey.Spacebar)
+			|| !WantsKeyRelease || !ReferenceEquals(control, FocusedControl))
 			return control.ProcessKey(key);
 
 		// Hold only one activation gesture at a time, even if both keys are down.
 		if (PressedControl != null) return true;
-		return BeginKeyPress(control, key);
-	}
-
-	private bool CanTrackPress(IInteractiveControl control, ConsoleKey key) =>
-		key is ConsoleKey.Enter or ConsoleKey.Spacebar && WantsKeyRelease && ReferenceEquals(control, FocusedControl);
-
-	private bool BeginKeyPress(IInteractiveControl control, ConsoleKeyInfo key)
-	{
 		_pressedKey = key;
 		PressedControl = control;
 		bool handled = false;

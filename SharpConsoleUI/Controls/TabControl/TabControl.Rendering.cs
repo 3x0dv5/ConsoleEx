@@ -35,11 +35,29 @@ namespace SharpConsoleUI.Controls
 		{
 			SetActualBounds(bounds);
 
+			FillPage(buffer, bounds, clipRect, defaultFg);
+
 			// Paint tab headers at Y=0
 			if (_showTabHeader)
 				PaintTabHeaders(buffer, bounds, defaultFg, defaultBg);
 
 			// Tab content painted by layout system
+		}
+
+		/// <summary>
+		/// Fills the area under the header with the control's own background color, when one is set.
+		/// </summary>
+		private void FillPage(CharacterBuffer buffer, LayoutRect bounds, LayoutRect clipRect, Color fg)
+		{
+			if (_backgroundColor == null) return;
+			int top = bounds.Y + Margin.Top + TabHeaderHeight;
+			var page = new LayoutRect(
+				bounds.X + Margin.Left,
+				top,
+				Math.Max(0, bounds.Width - Margin.Left - Margin.Right),
+				Math.Max(0, bounds.Bottom - Margin.Bottom - top)).Intersect(clipRect);
+			if (page.Width > 0 && page.Height > 0)
+				ControlRenderingHelpers.FillRect(buffer, page, fg, _backgroundColor.Value);
 		}
 
 		private void PaintTabHeaders(CharacterBuffer buffer, LayoutRect bounds,
@@ -165,13 +183,14 @@ namespace SharpConsoleUI.Controls
 			bool showHint = HasFocus && snapshot.Count > 1;
 			int navHintDisplayWidth = UnicodeWidth.GetStringWidth(navHint);
 			int hintStartX = headerRight - navHintDisplayWidth;
-			int tabsEndX = x; // capture before fill loops modify x
+			bool drawHint = showHint && hintStartX >= x - 1;
 
 			// Drawn after the tabs and before the fill, so the cell it needs is one the fill will not
 			// take back. It sits at the row's own right edge rather than after the last tab: it marks
 			// where the row ends, and a strip a cell short of full would otherwise strand it mid-row.
-			int fillRight = headerRight;
-			if (strip.MoreRight && _showTabScrollIndicators && headerRight - 1 >= headerLeft)
+			// The fill stops where the hint begins: painted twice, a see-through color is stronger there.
+			int fillRight = drawHint ? hintStartX : headerRight;
+			if (strip.MoreRight && _showTabScrollIndicators && !drawHint && headerRight - 1 >= headerLeft)
 			{
 				buffer.SetNarrowCell(headerRight - 1, headerY, ControlDefaults.TabScrollRightGlyph, markColor, bgColor);
 				fillRight--;
@@ -249,7 +268,7 @@ namespace SharpConsoleUI.Controls
 			}
 
 			// Navigation hint at the right edge of the header row
-			if (showHint && hintStartX >= tabsEndX - 1)
+			if (drawHint)
 			{
 				var navHintCells = Parsing.MarkupParser.Parse(navHint, Color.Grey, bgColor);
 				for (int h = 0; h < navHintCells.Count; h++)

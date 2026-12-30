@@ -18,6 +18,7 @@ ButtonControl is a clickable button that responds to keyboard (Space/Enter) and 
 | `Text` | `string` | `"Button"` | Button text displayed |
 | `Width` | `int?` | `null` | Fixed width (auto-sized if null) |
 | `IsEnabled` | `bool` | `true` | Enable/disable button |
+| `HoverEnabled` | `bool` | `true` | Highlight the button on mouse hover |
 | `BackgroundColor` | `Color?` | `null` | Background color (uses theme if null) |
 | `ForegroundColor` | `Color?` | `null` | Text color (uses theme if null) |
 | `HasFocus` | `bool` | `false` | Whether button has keyboard focus |
@@ -101,23 +102,24 @@ the key to move to **Secondary** without clicking either button.
 
 | Action | Result |
 |--------|--------|
-| **Hover** | Tint the button and show a hand pointer without moving keyboard focus |
+| **Hover** | Highlight the button without moving keyboard focus |
 | **Press and hold** | Focus the button and reverse its colours while the pointer is over it |
 | **Release at the press position** | Fire one click and return to the hover colour |
 | **Drag outside and release** | Clear the highlight without firing a click |
 
-Hover requires a terminal that reports pointer movement. On terminals that support
-[OSC 22](../DRIVERS.md#title-pointer-and-other-terminal-writes), the hand appears over
-the enabled button, stays during a press and returns to the default pointer outside
-the button. The margins keep the default pointer. Other terminals still show the tint.
+Hover requires a terminal that reports mouse movement. Set `button.HoverEnabled = false`
+to turn off the highlight. Press feedback, focus and click events still work.
+
+Themes can set `ButtonHoverBackgroundColor` and `ButtonHoverForegroundColor`
+independently. Both default to `null`. With no fill override, the button mixes its
+background 22% toward its text colour. A transparent button uses the container
+background for this mix and returns to transparency when the mouse leaves.
+With no text override, the button adjusts the label for contrast against the
+hover fill. Buttons with a non-default `ColorRole` always use the automatic colours.
 
 If a click starts and ends between frames, the button briefly shows the pressed
 colours without delaying the click handler. Mouse feedback works independently of
 keyboard release tracking.
-
-If a derived button already draws its own hover and press states and manages the
-pointer, add `protected override bool UseNativeMouseFeedback => false;` to the class.
-The base button still handles hit testing, focus and click delivery.
 
 ## Visual States
 

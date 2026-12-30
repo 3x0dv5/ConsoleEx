@@ -24,7 +24,7 @@ namespace SharpConsoleUI.Controls
 	/// A horizontal toolbar control that contains buttons, separators, and other controls.
 	/// Supports Tab navigation between focusable items and Enter key activation of buttons.
 	/// </summary>
-	public class ToolbarControl : BaseControl, IContainer, IInteractiveControl, IFocusableControl, IMouseAwareControl, IContainerControl, ILogicalCursorProvider, ICursorShapeProvider, IFocusScope, IColorRoleableControl
+	public class ToolbarControl : BaseControl, IContainer, IBackgroundFiller, IInteractiveControl, IFocusableControl, IMouseAwareControl, IContainerControl, ILogicalCursorProvider, ICursorShapeProvider, IFocusScope, IColorRoleableControl, IDisposesChildrenOnRemove
 	{
 
 		#region ColorRole
@@ -100,6 +100,10 @@ namespace SharpConsoleUI.Controls
 			total += Margin.Left + Margin.Right;
 			return total;
 		}
+
+		/// <summary>The strip is filled for a color of its own or a role, not for the color of the theme.</summary>
+		bool IBackgroundFiller.FillsBackground => _backgroundColorValue != null
+			|| ColorResolver.ColorRoleBackground(ColorRole, Container, Outline, CurrentRoleState, mode: ColorRoleMode) != null;
 
 		/// <summary>
 		/// Gets or sets the background color of the toolbar.
@@ -325,6 +329,7 @@ namespace SharpConsoleUI.Controls
 			{
 				this.ReleaseFocusFrom(item);
 				item.Container = null;
+				ControlRemoval.Release(item);
 			}
 			_focusedItem = null;
 			SavedFocus = null;
@@ -336,6 +341,12 @@ namespace SharpConsoleUI.Controls
 		/// </summary>
 		/// <returns>A new toolbar builder.</returns>
 		public static ToolbarBuilder Create() => new ToolbarBuilder();
+
+		/// <summary>
+		/// Gets or sets whether removing this container from its window or parent also disposes everything
+		/// inside it, nested containers included. By default its children stay in it, alive.
+		/// </summary>
+		public bool DisposeChildrenOnRemove { get; set; }
 
 		/// <inheritdoc/>
 		protected override void OnDisposing()
@@ -521,6 +532,7 @@ namespace SharpConsoleUI.Controls
 				{
 					_focusedItem = null;
 				}
+				ControlRemoval.Release(item);
 				Invalidate(Invalidation.Relayout);
 			}
 		}
@@ -574,7 +586,7 @@ namespace SharpConsoleUI.Controls
 			Color bgColor = _backgroundColorValue
 				?? roleBg
 				?? theme?.ToolbarBackgroundColor
-				?? Container?.BackgroundColor
+				?? ColorResolver.InheritedBackground(Container)
 				?? defaultBg;
 
 			Color fgColor = _foregroundColorValue

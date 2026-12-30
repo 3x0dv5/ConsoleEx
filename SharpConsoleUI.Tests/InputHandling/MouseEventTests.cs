@@ -1,3 +1,4 @@
+using SharpConsoleUI.Surfaces;
 using System.Drawing;
 using SharpConsoleUI.Controls;
 using SharpConsoleUI.Drivers;
@@ -10,88 +11,73 @@ namespace SharpConsoleUI.Tests.InputHandling;
 
 public class MouseEventTests
 {
-	private sealed class PointerDriver : HeadlessConsoleDriver, IConsoleDriver
-	{
-		internal List<string?> Shapes { get; } = new();
-
-		/// <inheritdoc/>
-		void IConsoleDriver.SetPointerShape(string? shape) => Shapes.Add(shape);
-	}
-
-	private static (ConsoleWindowSystem System, Window Window, ButtonControl Button, PointerDriver Driver) PointerFixture()
-	{
-		var driver = new PointerDriver();
-		var system = new ConsoleWindowSystem(driver);
-		var window = new Window(system) { Left = 2, Top = 2, Width = 40, Height = 10 };
-		var button = new ButtonControl { Text = "Go", Width = 12, Margin = new Margin(2, 0, 0, 0) };
-		window.AddControl(button);
-		system.AddWindow(window);
-		system.Render.UpdateDisplay();
-		return (system, window, button, driver);
-	}
-
-	private static void PointAt(ConsoleWindowSystem system, Window window, int x, params MouseFlags[] flags)
-	{
-		var position = new Point(window.Left + window.InsetLeft + x,
-			system.DesktopUpperLeft.Y + window.Top + window.InsetTop);
-		system.Input.InjectMouseEvent(flags.ToList(), position);
-		system.Render.UpdateDisplay();
-	}
-
-	/// <summary>Checks that the hand covers just the button face and stays steady through a click.</summary>
-	/// <remarks>Include movement inside the button and a return to the margin to detect redundant terminal writes.</remarks>
-	[Fact]
-	public void ButtonRequestsHandOnlyWhileInsideItsFace()
-	{
-		var (system, window, _, driver) = PointerFixture();
-		PointAt(system, window, 0, MouseFlags.ReportMousePosition);
-		Assert.Empty(driver.Shapes);
-		PointAt(system, window, 2, MouseFlags.ReportMousePosition);
-		Assert.Equal("pointer", Assert.Single(driver.Shapes));
-		PointAt(system, window, 6, MouseFlags.ReportMousePosition);
-		PointAt(system, window, 6, MouseFlags.Button1Pressed);
-		PointAt(system, window, 6, MouseFlags.Button1Released, MouseFlags.Button1Clicked);
-		Assert.Single(driver.Shapes);
-		PointAt(system, window, 1, MouseFlags.ReportMousePosition);
-		Assert.Equal(new string?[] { "pointer", null }, driver.Shapes);
-	}
-
-	/// <summary>Checks that jumping straight from a button to the desktop restores the pointer.</summary>
+	/// <summary>Checks that jumping from a button straight to the desktop ends hover exactly once.</summary>
 	/// <remarks>Skip the window border and move twice outside to detect missed or duplicate leave events.</remarks>
 	[Fact]
 	public void ButtonReceivesOneLeaveWhenPointerJumpsOutsideWindow()
 	{
-		var (system, window, button, driver) = PointerFixture();
+		var system = new ConsoleWindowSystem(new HeadlessConsoleDriver());
+		var window = new Window(system) { Left = 2, Top = 2, Width = 40, Height = 10 };
+		var button = new ButtonControl { Text = "Go", Width = 12 };
+		window.AddControl(button);
+		system.AddWindow(window);
+		system.Render.UpdateDisplay();
+
 		int leaves = 0;
 		button.MouseLeave += (_, _) => leaves++;
-		PointAt(system, window, 4, MouseFlags.ReportMousePosition);
-		PointAt(system, window, window.Width + 1, MouseFlags.ReportMousePosition);
-		PointAt(system, window, window.Width + 2, MouseFlags.ReportMousePosition);
+		int y = system.DesktopUpperLeft.Y + window.Top + window.InsetTop;
+		void MoveTo(int x) => system.Input.InjectMouseEvent([MouseFlags.ReportMousePosition], new Point(x, y));
+
+		MoveTo(window.Left + window.InsetLeft + 4);
+		MoveTo(window.Left + window.Width + 1);
+		MoveTo(window.Left + window.Width + 2);
 		Assert.Equal(1, leaves);
-		Assert.Equal(new string?[] { "pointer", null }, driver.Shapes);
-		PointAt(system, window, 4, MouseFlags.ReportMousePosition);
-		Assert.Equal(new string?[] { "pointer", null, "pointer" }, driver.Shapes);
 	}
 
-	/// <summary>Checks that a button can relinquish the pointer without a mouse leave event.</summary>
-	/// <remarks>Change the button while the pointer is stationary, then move away to detect duplicate resets.</remarks>
+	/// <summary>A button that opens a dialog under the mouse must not stay highlighted behind it.</summary>
 	[Fact]
-	public void ButtonRestoresPointerWhenDisabledHiddenOrRemoved()
+	public void ButtonLosesHighlightWhenItOpensADialog()
 	{
-		var (system, window, button, driver) = PointerFixture();
-		PointAt(system, window, 4, MouseFlags.ReportMousePosition);
-		button.IsEnabled = false;
-		Assert.Equal(new string?[] { "pointer", null }, driver.Shapes);
-		PointAt(system, window, 5, MouseFlags.ReportMousePosition);
-		button.IsEnabled = true;
-		PointAt(system, window, 6, MouseFlags.ReportMousePosition);
-		button.Visible = false;
-		Assert.Equal(new string?[] { "pointer", null, "pointer", null }, driver.Shapes);
-		button.Visible = true;
-		PointAt(system, window, 7, MouseFlags.ReportMousePosition);
-		window.RemoveContent(button);
-		PointAt(system, window, 20, MouseFlags.ReportMousePosition);
-		Assert.Equal(new string?[] { "pointer", null, "pointer", null, "pointer", null }, driver.Shapes);
+		var system = new ConsoleWindowSystem(new HeadlessConsoleDriver());
+		var window = new Window(system) { Left = 2, Top = 2, Width = 40, Height = 10 };
+		var button = new ButtonControl { Text = "Go", Width = 12 };
+		var other = new ButtonControl { Text = "Other", Width = 12 };
+		window.AddControl(button);
+		window.AddControl(other);
+		system.AddWindow(window);
+		window.FocusManager.SetFocus(other, FocusReason.Keyboard);
+		system.Render.UpdateDisplay();
+
+		Window? dialog = null;
+		int leaves = 0;
+		button.MouseLeave += (_, _) => leaves++;
+		button.Click += (_, _) =>
+		{
+			dialog = new Window(system) { Left = 20, Top = 14, Width = 20, Height = 6, IsModal = true };
+			system.AddWindow(dialog);
+			system.SetActiveWindow(dialog);
+		};
+		var at = new Point(window.Left + window.InsetLeft + 1, system.DesktopUpperLeft.Y + window.Top + window.InsetTop);
+		Color Face()
+		{
+			system.Render.UpdateDisplay();
+			return system.ComposedSurface()[at.X, at.Y].Background;
+		}
+		void Mouse(params MouseFlags[] flags) => system.Input.InjectMouseEvent([.. flags], at);
+
+		var plain = Face();
+		Mouse(MouseFlags.ReportMousePosition);
+		Assert.NotEqual(plain, Face());
+		Mouse(MouseFlags.Button1Pressed);
+		Mouse(MouseFlags.Button1Released, MouseFlags.Button1Clicked);
+
+		Assert.Same(dialog, system.WindowStateService.ActiveWindow);
+		Assert.Equal(plain, Face());
+		Assert.Equal(1, leaves);
+
+		system.CloseWindow(dialog!);
+		Mouse(MouseFlags.ReportMousePosition);
+		Assert.NotEqual(plain, Face());
 	}
 
 	[Fact]

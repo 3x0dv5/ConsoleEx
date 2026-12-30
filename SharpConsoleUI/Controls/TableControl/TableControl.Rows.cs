@@ -454,6 +454,7 @@ public partial class TableControl
 		{
 			index = Math.Clamp(index, 0, _rows.Count);
 			foreach (var row in rows) row.Owner = this;
+			PrepareRowsForChangeLocked();
 			_rows.InsertRange(index, rows);
 			_rowHeights.InvalidateFrom(index);
 			_rowView.RecordInsert(index, rows.Count);
@@ -491,6 +492,7 @@ public partial class TableControl
 
 			for (int i = index; i < index + count; i++)
 				_rows[i].Owner = null;
+			PrepareRowsForChangeLocked();
 			_rows.RemoveRange(index, count);
 			_rowHeights.InvalidateFrom(index);
 			_rowView.RecordRemove(index, count);
@@ -523,7 +525,7 @@ public partial class TableControl
 		{
 			oldRows = _rows;
 			foreach (var oldRow in oldRows) oldRow.Owner = null;
-			_rows = new List<TableRow>(rows);
+			ReplaceRowsLocked(new List<TableRow>(rows));
 			foreach (var row in _rows) row.Owner = this;
 			_rowHeights.InvalidateAll();
 			_rowView.RecordReset();
@@ -541,6 +543,7 @@ public partial class TableControl
 	private void InvalidateAfterRowChange()
 	{
 		InvalidateColumnWidths();
+		FollowNewRows();
 		Invalidate(Invalidation.Relayout);
 	}
 
@@ -747,7 +750,9 @@ public partial class TableControl
 			_selectedRowIndex = position;
 		}
 
-		if (before.Selected.Length > 0 || _selectedRowIndices.Count > 0)
+		// Under a filter, a row that was hidden and checked can come into view with this change.
+		bool followChecks = ChecksAreSelection && _rowView.IsFilterMapActive;
+		if (before.Selected.Length > 0 || _selectedRowIndices.Count > 0 || followChecks)
 		{
 			var restored = new HashSet<int>();
 			foreach (int dataIndex in before.Selected)
@@ -756,6 +761,9 @@ public partial class TableControl
 				if (position >= 0 && position < rowCount)
 					restored.Add(position);
 			}
+
+			if (followChecks)
+				restored.UnionWith(CheckedPositions());
 
 			bool countChanged = restored.Count != _selectedRowIndices.Count;
 			_selectedRowIndices = restored;

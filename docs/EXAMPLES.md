@@ -4,6 +4,12 @@ This document provides an overview of all example applications demonstrating Sha
 
 ## Videos
 
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=DXEQlOmgL84"><img src="images/showcase.webp" alt="Most people think terminals are just for text. Then the apps appear: a map of books, a game, a desktop. One .NET library." width="800"></a><br>
+  <strong><a href="https://www.youtube.com/watch?v=DXEQlOmgL84">Watch: every app in this video is one .NET library</a></strong><br>
+  Books, games, files, coding agents and a desktop over SSH, all built with SharpConsoleUI. One minute.
+</p>
+
 | | |
 |:---:|:---:|
 | [![cxshell — a desktop in the terminal](https://img.youtube.com/vi/LOH_yuFBHss/mqdefault.jpg)](https://www.youtube.com/watch?v=LOH_yuFBHss)<br>**[cxshell — a desktop in the terminal](https://www.youtube.com/watch?v=LOH_yuFBHss)**<br>A full desktop environment: Start menu, taskbar, app manager, and other TUI applications running live inside its windows. | [![DemoApp showcase](https://img.youtube.com/vi/Oz8Yo50GfOs/mqdefault.jpg)](https://www.youtube.com/watch?v=Oz8Yo50GfOs)<br>**[DemoApp showcase](https://www.youtube.com/watch?v=Oz8Yo50GfOs)**<br>A tour of the bundled DemoApp — windows, controls, markup, compositor effects and dialogs. |
@@ -82,7 +88,7 @@ A Start menu, taskbar, system tray and movable windows, with an app manager that
 ### cxnet
 Real-time network throughput monitor for the terminal.
 
-![cxnet demo](images/examples/cxnet-demo.gif)
+![cxnet demo](images/examples/cxnet-demo.webp)
 
 **Project:** [github.com/nickprotop/cxnet](https://github.com/nickprotop/cxnet)
 
@@ -142,6 +148,35 @@ Live CPU, memory, network and storage metrics with a hardware identity dashboard
 - A sortable, mouse-selectable process table with a detail pane beside it
 - Sparkline history driven by an async per-window render loop
 - Double-click actions and a status bar carrying live system totals
+
+---
+
+### cxbooks
+Search your books and documents, and see where in each book the words are.
+
+![cxbooks search](images/examples/cxbooks-search.png)
+
+**Project:** [github.com/nickprotop/cxbooks](https://github.com/nickprotop/cxbooks)
+
+Point it at your folders and it reads every PDF, EPUB, Word document, web page and text file into a [LeanCorpus](https://github.com/jordansrowles/LeanCorpus) index, one document a page. From then on a word takes milliseconds, and searching works while it is still reading.
+
+**Key Features:**
+- A bar for each book, from its first page to its last, with the page at the peak open beside it
+- A map of the library: books with alike words are near each other, and a search lights them up
+- An X-ray of one book: the people of a novel or the subjects of a textbook, and the pages they are on
+- Accents and capitals never matter, in Greek as in English
+- Reads in the background and continues where it stopped
+
+**SharpConsoleUI features on show:**
+- `PixelSurface` on a `CanvasControl` for everything on the four screens: covers, bars, glowing stars and text over them
+- An options dialog with a `NavigationView` rail, `RadioControl`, `SliderControl` and `CheckboxControl`, and the built-in folder picker
+- One theme derived with `Theme.From` that dresses the dialogs and the folder picker
+- Results and covers marshalled from background work with `EnqueueOnUIThread`, so the screen never waits
+- Tests that use the whole application through the `HeadlessConsoleDriver`
+
+| Search | Map | X-ray |
+|--------|-----|-------|
+| ![Search](images/examples/cxbooks-search.png) | ![Map](images/examples/cxbooks-map.png) | ![X-ray](images/examples/cxbooks-xray.png) |
 
 ---
 
@@ -764,7 +799,7 @@ dotnet run --project Examples/DemoApp
 ### Desktop Background (DemoApp)
 Configurable desktop backgrounds with solid colors, gradients, patterns, and animated effects.
 
-![Desktop Background](images/examples/consoleex-matrix-background.gif)
+![Desktop Background](images/examples/consoleex-matrix-background.webp)
 
 ```bash
 dotnet run --project Examples/DemoApp
@@ -853,6 +888,22 @@ dotnet run --project Examples/MenuDemo
 
 ---
 
+### ControlBoard
+
+The common controls in one window, each in a box with its name: a live chart, a heatmap, a form, a tree, a code
+editor, a pixel canvas, a table with 100,000 rows, bars and markup.
+
+![ControlBoard](images/examples/control-board.png)
+
+**What it shows:** a `GridControl` as the frame of a window, `PanelControl` boxes with titles, a chart that moves on
+the UI thread, and a table that asks only for the rows it shows. Add `--headless` to run it without a terminal.
+
+```bash
+dotnet run --project Examples/ControlBoard
+```
+
+---
+
 ## More Examples
 
 These examples demonstrate specific features without full screenshots.
@@ -892,6 +943,7 @@ These examples demonstrate specific features without full screenshots.
 | MultiDashboard | ✅ | | | | | |
 | FigletShowcaseExample | | | | | | |
 | MenuDemo | | | ✅ | | | |
+| ControlBoard | ✅ | | ✅ | | | |
 | FrameRateDemo | | | | | | |
 | FullScreenExample | | | ✅ | | | |
 | StartMenuDemo | | | ✅ | | ✅ | |

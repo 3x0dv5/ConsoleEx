@@ -106,6 +106,35 @@ namespace SharpConsoleUI.Controls
 			return Margin.Left + GetCachedTextLength(prefix);
 		}
 
+		private int _measuredNodes;
+
+		/// <summary>How many node texts were measured since the tree was created. Test-visible.</summary>
+		internal int MeasuredNodeCountForTest => _measuredNodes;
+
+		/// <summary>
+		/// The width of the widest row: its guides, the expander when it has children, and its text.
+		/// </summary>
+		/// <remarks>
+		/// The guides are the same width for every node at a depth, whichever glyphs they are (see
+		/// <see cref="TreeGuideHelper.AppendPrefix"/>), so they are added up rather than built.
+		/// </remarks>
+		private int WidestNode(List<TreeNode> nodes, string expanderMarkup)
+		{
+			int terminal = MeasuredWidth.Terminal;
+			int expander = GetCachedTextLength(expanderMarkup);
+			int connector = GetCachedTextLength(BuildTreePrefix(1, [true], GetGuideChars()));
+			int level = GetCachedTextLength(BuildTreePrefix(2, [true, true], GetGuideChars())) - connector;
+
+			int widest = 0;
+			foreach (var node in nodes)
+			{
+				int guides = node.Depth == 0 ? 0 : (node.Depth - 1) * level + connector;
+				int width = guides + (node.ChildList.Count > 0 ? expander : 0) + node.TextWidth.Of(node.Text, terminal, ref _measuredNodes);
+				widest = Math.Max(widest, width);
+			}
+			return widest;
+		}
+
 		#region IDOMPaintable Implementation
 
 		/// <inheritdoc/>
@@ -121,27 +150,7 @@ namespace SharpConsoleUI.Controls
 			int contentWidth = constraints.MaxWidth - Margin.Left - Margin.Right;
 
 			// Calculate max item width
-			int maxItemWidth = 0;
-			var guideChars = GetGuideChars();
-			foreach (var node in snapshot)
-			{
-				int depth = node.Depth;
-				bool[] ancestorIsLast = GetAncestorIsLastArray(node);
-				string prefix = BuildTreePrefix(depth, ancestorIsLast, guideChars);
-				string displayText = node.Text ?? string.Empty;
-				string expandIndicator = node.Children.Count > 0 ? _expandedIndicatorMarkup : "";
-				int itemWidth = GetCachedTextLength(prefix + expandIndicator + displayText);
-				if (itemWidth > maxItemWidth) maxItemWidth = itemWidth;
-			}
-
-			// Calculate width based on content or explicit width
-			int contentBasedWidth = (Width ?? maxItemWidth) + Margin.Left + Margin.Right;
-
-			// For Stretch alignment, request full available width
-			// For other alignments, request only what content needs
-			int width = HorizontalAlignment == HorizontalAlignment.Stretch
-				? constraints.MaxWidth
-				: contentBasedWidth;
+			int maxItemWidth = WidestNode(snapshot, _expandedIndicatorMarkup);
 
 			// Calculate height based on visible items
 			int effectiveMaxVisibleItems;
@@ -169,15 +178,29 @@ namespace SharpConsoleUI.Controls
 				height = _height.Value;
 			}
 
+			// A content-sized tree must grow by the scrollbar column; an explicit Width and Stretch keep theirs.
+			int scrollbarWidth = showScrollbar ? 1 : 0;
+			int contentBasedWidth = (Width ?? (maxItemWidth + scrollbarWidth)) + Margin.Left + Margin.Right;
+
+			// For Stretch alignment, request full available width
+			// For other alignments, request only what content needs
+			int width = HorizontalAlignment == HorizontalAlignment.Stretch
+				? constraints.MaxWidth
+				: contentBasedWidth;
+
 			return new LayoutSize(
 				Math.Clamp(width, constraints.MinWidth, constraints.MaxWidth),
 				Math.Clamp(height, constraints.MinHeight, constraints.MaxHeight)
 			);
 		}
 
+		private int _lastPaintedVisibleItems;
+
 		/// <inheritdoc/>
 		public override void PaintDOM(CharacterBuffer buffer, LayoutRect bounds, LayoutRect clipRect, Color defaultFg, Color defaultBg)
 		{
+			bool keepSelection = bounds.Height < ActualHeight &&
+				ScrollingHelper.WasVisible(CurrentSelectedIndex, CurrentScrollOffset, _lastPaintedVisibleItems);
 			SetActualBounds(bounds);
 
 			var bgColor = ColorResolver.ResolveTreeBackground(_backgroundColorValue, Container);
@@ -221,6 +244,9 @@ namespace SharpConsoleUI.Controls
 			int scrollbarWidth = showScrollbar ? 1 : 0;
 			int renderContentWidth = contentWidth - scrollbarWidth;
 			_calculatedMaxVisibleItems = effectiveMaxVisibleItems;
+
+			_lastPaintedVisibleItems = effectiveMaxVisibleItems;
+			if (keepSelection) EnsureSelectedItemVisible();
 
 			// Get and validate scroll offset
 			int scrollOffset = CurrentScrollOffset;
