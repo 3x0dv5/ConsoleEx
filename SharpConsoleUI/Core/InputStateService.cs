@@ -235,12 +235,7 @@ namespace SharpConsoleUI.Core
 				}
 			}
 
-			NotifyKeyPressed(key);
-			_wakeCallback?.Invoke();
-		}
-
-		private void NotifyKeyPressed(ConsoleKeyInfo key)
-		{
+			// Fire key pressed event
 			var args = new KeyPressEventArgs(key);
 			ThreadPool.QueueUserWorkItem(_ =>
 			{
@@ -253,6 +248,9 @@ namespace SharpConsoleUI.Core
 					// Swallow exceptions from event handlers
 				}
 			});
+
+			// Wake the main loop
+			_wakeCallback?.Invoke();
 		}
 
 		/// <summary>

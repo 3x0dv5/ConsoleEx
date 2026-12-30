@@ -120,17 +120,15 @@ namespace SharpConsoleUI.Input
 			// next turn, or the loop would never get past it to paint.
 			long upTo = _inputStateService.LastOrder;
 
-			do
+			while (true)
 			{
 				// A paste is delivered when what came before it has been, and not sooner.
 				while (DeliverDuePaste()) { }
-			} while (DeliverDueMouse(upTo) || DeliverDueKey());
 
-			UpdateKeyReporting();
-		}
+				if (DeliverDueMouse(upTo)) continue;
 
-		private void UpdateKeyReporting()
-		{
+				if (!DeliverDueKey()) break;
+			}
 			var target = ReleaseTarget();
 			if (_consoleDriver is NetConsoleDriver driver)
 				driver.SetKeyReporting(target != null);
@@ -153,13 +151,12 @@ namespace SharpConsoleUI.Input
 
 		private FocusManager? ReleaseTarget()
 		{
-			if (_context.ActiveWindow is not { } window) return null;
-			var focus = window.FocusManager;
-			if (focus.WantsKeyRelease && _context.DesktopPortalService.TopCapturingPortal == null)
+			var focus = _context.ActiveWindow?.FocusManager;
+			if (focus?.WantsKeyRelease == true && _context.DesktopPortalService.TopCapturingPortal == null)
 				return focus;
 
 			// A control can be disabled or a portal can take the keyboard without moving focus.
-			focus.CancelKeyPress();
+			focus?.CancelKeyPress();
 			return null;
 		}
 
@@ -173,90 +170,119 @@ namespace SharpConsoleUI.Input
 			{
 				if (_inputStateService.DequeueDueKey() is not { } input) return;
 				delivered = true;
-				RouteKey(input.KeyInfo, input.Phase);
+				if (input.Phase == KeyPhase.Up)
+				{
+					ReleaseTarget()?.ReleaseKey(input.KeyInfo.Key);
+					return;
+				}
+
+				// Repeats of a held activation key must not submit a newly focused field.
+				if (input.Phase != KeyPhase.Repeat)
+					HandleKey(input.KeyInfo, reportsRelease: input.Phase == KeyPhase.Down);
 			});
 			return delivered;
 		}
 
-		private void RouteKey(ConsoleKeyInfo key, KeyPhase phase)
+		/// <summary>Routes one key to a popup, a shortcut or the active window.</summary>
+		private void HandleKey(ConsoleKeyInfo keyInfo, bool reportsRelease)
 		{
-			if (phase == KeyPhase.Up)
+			// Taped here, where a key enters the dispatch, for the same
+			// reason a pointing event is taped after the recognizer: this
+			// is the thing the controls actually see. Without it `events`
+			// answered half the question - a control that never received a
+			// key and one that mishandled it look identical from outside.
+			RecordKey(keyInfo);
+
+			// A CAPTURING desktop portal takes the keyboard while open: its content gets the key first
+			// (nav / type-ahead / Enter), a key it does NOT consume falls through to global shortcuts
+			// so app-level shortcuts still work, and Escape closes it. The portal then consumes the
+			// frame (return).
+			//
+			// Only capturing portals do this. A passive overlay — a toast — sits on top of the window
+			// but must not eat what the user types: swallowing it loses keystrokes with no sign
+			// anything happened, which reads as the app ignoring the keyboard. So look past
+			// non-capturing portals for the top one that actually wants keys; when there is none,
+			// fall through to the normal path exactly as if no portal were open.
+			var topPortal = _context.DesktopPortalService.TopCapturingPortal;
+			if (topPortal != null)
 			{
-				ReleaseTarget()?.ReleaseKey(key.Key);
+				_context.ActiveWindow?.FocusManager.CancelKeyPress();
+				bool handled = false;
+				if (topPortal.Content is Controls.IInteractiveControl interactive)
+				{
+					handled = interactive.ProcessKey(keyInfo);
+				}
+				if (!handled)
+				{
+					handled = _context.TryHandleGlobalShortcut(keyInfo);
+				}
+				// The configured exit key (default Ctrl+Q) is a quit-from-anywhere shortcut — it
+				// must work with a portal open too, not be swallowed by the portal capture.
+				if (!handled && _context.Options.ExitKey.HasValue
+					&& (keyInfo.Modifiers & ConsoleModifiers.Control) != 0
+					&& keyInfo.Key == _context.Options.ExitKey.Value)
+				{
+					_context.RequestExit(0);
+					handled = true;
+				}
+				if (!handled && keyInfo.Key == ConsoleKey.Escape)
+				{
+					_context.DesktopPortalService.RemovePortal(topPortal);
+				}
+				return; // A capturing portal consumes the frame
+			}
+
+			// Check for Start menu shortcut first
+			if (HandleStartMenuShortcut(keyInfo))
+			{
 				return;
 			}
 
-			// Repeats of a held activation key must not submit a newly focused field.
-			if (phase != KeyPhase.Repeat)
-				HandleKey(key, reportsRelease: phase == KeyPhase.Down);
-		}
-
-		private void HandleKey(ConsoleKeyInfo key, bool reportsRelease)
-		{
-			// Record only keys that reach dispatch, just as we do for recognized mouse gestures.
-			RecordKey(key);
-			if (_context.DesktopPortalService.TopCapturingPortal is { } portal)
+			// Check for application-registered global shortcuts
+			if (_context.TryHandleGlobalShortcut(keyInfo))
 			{
-				HandlePortalKey(portal, key);
 				return;
 			}
 
-			if (HandleStartMenuShortcut(key) || _context.TryHandleGlobalShortcut(key)) return;
-			HandleWindowKey(key, reportsRelease);
-		}
-
-		private void HandlePortalKey(DesktopPortal portal, ConsoleKeyInfo key)
-		{
-			// A capturing portal takes priority over shortcuts. Passive overlays leave the window alone.
-			_context.ActiveWindow?.FocusManager.CancelKeyPress();
-			if (portal.Content is Controls.IInteractiveControl interactive && interactive.ProcessKey(key)) return;
-			HandlePortalShortcut(portal, key);
-		}
-
-		private void HandlePortalShortcut(DesktopPortal portal, ConsoleKeyInfo key)
-		{
-			if (_context.TryHandleGlobalShortcut(key)) return;
-			if (MatchesControlShortcut(key, _context.Options.ExitKey))
-				_context.RequestExit(0);
-			else if (key.Key == ConsoleKey.Escape)
-				_context.DesktopPortalService.RemovePortal(portal);
-		}
-
-		private static bool MatchesControlShortcut(ConsoleKeyInfo key, ConsoleKey? shortcut) =>
-			shortcut.HasValue && key.Modifiers.HasFlag(ConsoleModifiers.Control) && key.Key == shortcut.Value;
-
-		private void HandleWindowKey(ConsoleKeyInfo key, bool reportsRelease)
-		{
-			if (MatchesControlShortcut(key, _context.Options.WindowCycleKey))
+			// Check for window cycling (configurable, default Ctrl+T)
+			if (_context.Options.WindowCycleKey.HasValue &&
+				(keyInfo.Modifiers & ConsoleModifiers.Control) != 0 &&
+				keyInfo.Key == _context.Options.WindowCycleKey.Value)
+			{
 				_context.CycleActiveWindow();
-			else if (MatchesControlShortcut(key, _context.Options.ExitKey))
+			}
+			// Check for exit (configurable, default Ctrl+Q)
+			else if (_context.Options.ExitKey.HasValue &&
+				(keyInfo.Modifiers & ConsoleModifiers.Control) != 0 &&
+				keyInfo.Key == _context.Options.ExitKey.Value)
+			{
 				_context.RequestExit(0);
-			else if (_context.ActiveWindow is { } window)
-				DispatchToWindow(window, key, reportsRelease);
+			}
+			// Route to active window
+			else if (_context.ActiveWindow != null)
+			{
+				bool handled = _context.ActiveWindow.EventDispatcher?.ProcessInput(keyInfo, reportsRelease) ?? false;
+
+				if (!handled)
+				{
+					// Try window resize (Shift+arrows)
+					if ((keyInfo.Modifiers & ConsoleModifiers.Shift) != 0 && _context.ActiveWindow.IsResizable)
+					{
+						handled = HandleResizeInput(keyInfo);
+					}
+					// Try window move (Ctrl+arrows)
+					else if ((keyInfo.Modifiers & ConsoleModifiers.Control) != 0 && _context.ActiveWindow.IsMovable)
+					{
+						handled = HandleMoveInput(keyInfo);
+					}
+					// Try Alt+1-9 window selection (opt-out: an app may want the chord itself)
+					else if ((keyInfo.Modifiers & ConsoleModifiers.Alt) != 0 && _context.Options.AltDigitSelectsWindow)
+					{
+						handled = HandleAltInput(keyInfo);
+					}
+				}
+			}
 		}
-
-		private void DispatchToWindow(Window window, ConsoleKeyInfo key, bool reportsRelease)
-		{
-			if (window.EventDispatcher?.ProcessInput(key, reportsRelease) == true) return;
-			// The key handler can change or close the active window.
-			if (_context.ActiveWindow is { } active) HandleWindowShortcut(active, key);
-		}
-
-		private void HandleWindowShortcut(Window window, ConsoleKeyInfo key)
-		{
-			if (CanResize(window, key)) HandleResizeInput(key);
-			else if (CanMove(window, key)) HandleMoveInput(key);
-			else if (CanSelectWindow(key)) HandleAltInput(key);
-		}
-
-		private static bool CanResize(Window window, ConsoleKeyInfo key) =>
-			key.Modifiers.HasFlag(ConsoleModifiers.Shift) && window.IsResizable;
-
-		private static bool CanMove(Window window, ConsoleKeyInfo key) =>
-			key.Modifiers.HasFlag(ConsoleModifiers.Control) && window.IsMovable;
-
-		private bool CanSelectWindow(ConsoleKeyInfo key) =>
-			key.Modifiers.HasFlag(ConsoleModifiers.Alt) && _context.Options.AltDigitSelectsWindow;
 
 		#region Mouse Event Handling
 

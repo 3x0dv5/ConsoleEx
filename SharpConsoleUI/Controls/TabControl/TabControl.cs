@@ -34,9 +34,9 @@ namespace SharpConsoleUI.Controls
 	/// A tab control that displays multiple pages of content, with tab headers for switching between them.
 	/// Uses visibility toggling to show/hide tab content efficiently.
 	/// </summary>
-	public partial class TabControl : BaseControl, IContainer,
+	public partial class TabControl : BaseControl, IContainer, IBackgroundFiller,
 		IMouseAwareControl, IInteractiveControl, IContainerControl,
-		IFocusableControl, IFocusableContainerWithHeader, IColorRoleableControl
+		IFocusableControl, IFocusableContainerWithHeader, IColorRoleableControl, IDisposesChildrenOnRemove
 	{
 
 		#region ColorRole
@@ -550,6 +550,12 @@ namespace SharpConsoleUI.Controls
 			return new System.Drawing.Size(width, height);
 		}
 
+		/// <summary>
+		/// Gets or sets whether removing this container from its window or parent also disposes everything
+		/// inside it, nested containers included. By default its children stay in it, alive.
+		/// </summary>
+		public bool DisposeChildrenOnRemove { get; set; }
+
 		/// <inheritdoc/>
 		protected override void OnDisposing()
 		{
@@ -569,6 +575,9 @@ namespace SharpConsoleUI.Controls
 		#endregion
 
 		#region IContainer Implementation
+
+		/// <summary>The page is filled only when the control has a background color of its own.</summary>
+		bool IBackgroundFiller.FillsBackground => _backgroundColor != null;
 
 		/// <inheritdoc/>
 		public Color BackgroundColor

@@ -20,9 +20,9 @@ NavigationView adapts its navigation pane based on available width, inspired by 
 
 | Mode | Nav Pane | Content Header | Trigger (Auto) |
 |------|----------|----------------|----------------|
-| **Expanded** | Full: icons + text | Normal title + subtitle | `width >= ExpandedThreshold` (default 80) |
-| **Compact** | Icons only, 5 chars wide | Normal title + subtitle | `CompactThreshold <= width < ExpandedThreshold` (default 50-80) |
-| **Minimal** | Hidden (0 width) | `≡` hamburger left of title | `width < CompactThreshold` (default <50) |
+| **Expanded** | Full: icons + text | Normal title + subtitle | `width >= ExpandedThreshold` (default 72) |
+| **Compact** | Icons only, 5 chars wide | Normal title + subtitle | `CompactThreshold <= width < ExpandedThreshold` (default 42 to 71) |
+| **Minimal** | Hidden (0 width) | `≡` hamburger left of title | `width < CompactThreshold` (default below 42) |
 
 - **Compact mode**: The nav column shrinks to icon-only. A `≡` hamburger button at the top opens the full nav as a portal overlay. Clicking an icon directly selects that nav item.
 - **Minimal mode**: The nav column is completely hidden. The `≡` character in the content header opens a portal overlay with the full nav list. Clicking outside the portal dismisses it.
@@ -60,6 +60,7 @@ NavigationView supports **headers**, **sub-items**, and **separators** in additi
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `NavPaneWidth` | `int` | `26` | Width of the left navigation column (minimum 10) |
+| `DisposeChildrenOnRemove` | `bool` | `false` | When `true`, removing the view also disposes everything inside it (see [Moving and Removing Containers](../PATTERNS.md#25-moving-and-removing-containers)) |
 | `PaneHeader` | `string?` | `null` | Markup text shown as the nav pane header |
 | `SelectedItemBackground` | `Color` | `rgb(40,50,80)` | Background color for the selected nav item |
 | `SelectedItemForeground` | `Color` | `White` | Foreground color for the selected nav item |
@@ -71,8 +72,8 @@ NavigationView supports **headers**, **sub-items**, and **separators** in additi
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `PaneDisplayMode` | `NavigationViewDisplayMode` | `Auto` | Display mode: `Auto`, `Expanded`, `Compact`, or `Minimal` |
-| `ExpandedThreshold` | `int` | `80` | Width at or above which Auto resolves to Expanded |
-| `CompactThreshold` | `int` | `50` | Width at or above which Auto resolves to Compact (below = Minimal) |
+| `ExpandedThreshold` | `int` | `72` | Width at or above which Auto resolves to Expanded |
+| `CompactThreshold` | `int` | `42` | Width at or above which Auto resolves to Compact (below = Minimal) |
 | `CompactPaneWidth` | `int` | `5` | Width of the nav pane in Compact mode |
 | `AnimateTransitions` | `bool` | `true` | Whether mode transitions animate the nav pane width |
 | `CurrentDisplayMode` | `NavigationViewDisplayMode` | - | The resolved display mode (read-only, never `Auto`) |

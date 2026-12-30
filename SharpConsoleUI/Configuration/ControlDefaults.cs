@@ -159,6 +159,16 @@ namespace SharpConsoleUI.Configuration
 		/// </summary>
 		public const string DefaultFocusSuffix = "<";
 
+		/// <summary>
+		/// How far a button's background moves toward its text color under the mouse (default: 0.22)
+		/// </summary>
+		public const double ButtonHoverMix = 0.22;
+
+		/// <summary>
+		/// How long a button looks pressed when a click starts and ends between two frames (default: 100 ms)
+		/// </summary>
+		public const int ButtonClickFeedbackMs = 100;
+
 		// Dialog defaults
 		/// <summary>
 		/// Default width for dialog windows (default: 60 characters)
@@ -1313,6 +1323,21 @@ namespace SharpConsoleUI.Configuration
 		/// <summary>Lines of tokenized output retained per grammar before the least-recently-used is dropped.</summary>
 		public const int SyntaxTokenCacheSize = 4096;
 
+		/// <summary>
+		/// Most lines a text editor colors at once to reach the line it draws (default: 500). Further down it
+		/// shows a guess and goes on in the background.
+		/// </summary>
+		public const int SyntaxLinesAtOnce = 500;
+
+		/// <summary>How many lines above the first one it draws a text editor starts guessing its colors (default: 100).</summary>
+		public const int SyntaxGuessLinesAbove = 100;
+
+		/// <summary>Longest a text editor colors in the background before it lets the UI thread go on, in milliseconds (default: 10).</summary>
+		public const int SyntaxSliceMs = 10;
+
+		/// <summary>The pause between two such slices, in milliseconds (default: 3).</summary>
+		public const int SyntaxSlicePauseMs = 3;
+
 		/// <summary>Minimum text columns a multiline editor needs beside its gutter and scrollbar.</summary>
 		public const int MultilineEditMinimumTextColumns = 8;
 
@@ -1335,6 +1360,15 @@ namespace SharpConsoleUI.Configuration
 
 		/// <summary>Cells the checkbox column takes in a TableControl's checkbox mode, room for <c>"[x] "</c> (default: 4).</summary>
 		public const int TableCheckboxColumnWidth = 4;
+
+		/// <summary>Default mark of a checked <see cref="Controls.CheckboxControl"/>.</summary>
+		public const string CheckboxCheckedCharacter = "X";
+
+		/// <summary>Default mark of an unchecked <see cref="Controls.CheckboxControl"/>.</summary>
+		public const string CheckboxUncheckedCharacter = " ";
+
+		/// <summary>Default mark of a mixed <see cref="Controls.CheckboxControl"/>. One column wide in every terminal.</summary>
+		public const string CheckboxMixedCharacter = "-";
 
 		/// <summary>The checkbox cell for a checked row. Exactly TableCheckboxColumnWidth wide.</summary>
 		public const string TableCheckboxChecked = "[x] ";
@@ -1363,6 +1397,16 @@ namespace SharpConsoleUI.Configuration
 
 		/// <summary>Fewest rows a TableControl samples when sizing an auto-width column from its content (default: 50).</summary>
 		public const int TableColumnWidthSampleRows = 50;
+
+		/// <summary>
+		/// Most rows a TableControl samples when sizing an auto-width column from its content (default: 1000).
+		/// More than any screen shows, so it only matters to a table that is drawn at its full height, or
+		/// that has no height yet.
+		/// </summary>
+		public const int TableColumnWidthMaxSampleRows = 1000;
+
+		/// <summary>Cells a ListControl keeps free after its widest item when it sizes itself (default: 4).</summary>
+		public const int ListItemTrailingSpace = 4;
 
 		/// <summary>
 		/// Ends the last line of a wrapping table cell whose content did not fit in the column's

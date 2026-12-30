@@ -72,6 +72,7 @@ namespace SharpConsoleUI.Controls
 		private enum PointerState { Outside, Hovered, Pressed }
 
 		private PointerState _pointerState;
+		private bool _hoverEnabled = true;
 		private LayoutRect? _paintedFace;
 		private bool _mousePressDrawn;
 		private Animation.IAnimation? _clickFeedback;
@@ -123,7 +124,7 @@ namespace SharpConsoleUI.Controls
 			get => base.Container;
 			set
 			{
-				// Reset the old terminal before detaching, even without a mouse leave.
+				// A detached button may never receive MouseLeave.
 				if (!ReferenceEquals(base.Container, value))
 					UpdatePointerState(PointerState.Outside);
 				base.Container = value;
@@ -304,12 +305,19 @@ namespace SharpConsoleUI.Controls
 		/// <inheritdoc/>
 		public bool CanFocusWithMouse => IsEnabled;
 
-		/// <summary>Gets whether the button supplies hover colours, press feedback and the hand pointer.</summary>
-		/// <remarks>
-		/// Override with a constant false when a derived button draws its own mouse states and
-		/// manages the pointer. Mouse events, hit testing, focus and click delivery remain active.
-		/// </remarks>
-		protected virtual bool UseNativeMouseFeedback => true;
+		/// <summary>Gets or sets whether the button highlights on mouse hover. Defaults to true.</summary>
+		/// <remarks>Disable the highlight to keep the normal face until a press. Clicks and press feedback stay active.</remarks>
+		public bool HoverEnabled
+		{
+			get => _hoverEnabled;
+			set
+			{
+				if (_hoverEnabled == value) return;
+				_hoverEnabled = value;
+				OnPropertyChanged();
+				Invalidate(Invalidation.Repaint);
+			}
+		}
 
 		/// <summary>
 		/// Event fired when the button is clicked (by mouse or keyboard).
@@ -374,18 +382,11 @@ namespace SharpConsoleUI.Controls
 
 		private void UpdatePointerState(PointerState next)
 		{
-			if (_pointerState == next || !UseNativeMouseFeedback) return;
-			bool wasInside = _pointerState != PointerState.Outside;
-			bool isInside = next != PointerState.Outside;
-			if (wasInside != isInside)
-				SetButtonPointer(isInside);
+			if (_pointerState == next) return;
 			CancelQuickClickFeedback();
 			_pointerState = next;
 			Invalidate(Invalidation.Repaint);
 		}
-
-		private void SetButtonPointer(bool inside) =>
-			Container?.GetConsoleWindowSystem?.ConsoleDriver.SetPointerShape(inside ? "pointer" : null);
 
 		private void CancelQuickClickFeedback()
 		{
@@ -393,13 +394,11 @@ namespace SharpConsoleUI.Controls
 			_clickFeedback = null;
 		}
 
-		private bool NeedsQuickClickFeedback => UseNativeMouseFeedback && !_mousePressDrawn;
-
 		private bool HandleMouseClick(MouseEventArgs args, bool inside)
 		{
 			if (!inside) return false;
 			this.GetParentWindow()?.FocusManager.SetFocus(this, FocusReason.Mouse);
-			if (NeedsQuickClickFeedback) ShowQuickClick();
+			if (!_mousePressDrawn) ShowQuickClick();
 			TriggerClick(args);
 			args.Handled = true;
 			return true;
@@ -412,7 +411,7 @@ namespace SharpConsoleUI.Controls
 			var animations = Container?.GetConsoleWindowSystem?.Animations;
 			if (animations == null) return;
 			CancelQuickClickFeedback();
-			_clickFeedback = animations.Animate(0f, 1f, TimeSpan.FromMilliseconds(100),
+			_clickFeedback = animations.Animate(0f, 1f, TimeSpan.FromMilliseconds(Configuration.ControlDefaults.ButtonClickFeedbackMs),
 				onComplete: () => Invalidate(Invalidation.Repaint));
 			Invalidate(Invalidation.Repaint);
 		}
@@ -468,6 +467,8 @@ namespace SharpConsoleUI.Controls
 		private bool IsPressed =>
 			_keyboardPressed || _pointerState == PointerState.Pressed || _clickFeedback is { IsComplete: false };
 
+		private bool IsHovered => HoverEnabled && _pointerState == PointerState.Hovered;
+
 		private (Color Foreground, Color Background) ResolveFaceColors(ColorRoleState state)
 		{
 			var foreground = ResolveForeground(state);
@@ -475,7 +476,7 @@ namespace SharpConsoleUI.Controls
 			if (state == ColorRoleState.Disabled) return (foreground, background);
 			if (IsPressed)
 				return PressedColors(foreground, background);
-			if (_pointerState == PointerState.Hovered)
+			if (IsHovered)
 				return HoverColors(foreground, background);
 			return (foreground, background);
 		}
@@ -487,10 +488,26 @@ namespace SharpConsoleUI.Controls
 			return (pressedText, foreground);
 		}
 
-		private static (Color Foreground, Color Background) HoverColors(Color foreground, Color background)
+		private ITheme? HoverTheme =>
+			ColorRole == ColorRole.Default ? Container?.GetConsoleWindowSystem?.Theme : null;
+
+		private (Color Foreground, Color Background) HoverColors(Color foreground, Color background)
 		{
-			var tint = background.Mix(foreground, 0.22);
-			return (PaletteColors.EnsureContrastRatio(foreground, tint, PaletteColors.TextContrast), tint);
+			var theme = HoverTheme;
+			var tint = ResolveHoverBackground(theme?.ButtonHoverBackgroundColor, foreground, background);
+			var text = theme?.ButtonHoverForegroundColor
+				?? PaletteColors.EnsureContrastRatio(foreground, tint, PaletteColors.TextContrast);
+			return (text, tint);
+		}
+
+		private Color ResolveHoverBackground(Color? hoverBackground, Color foreground, Color background)
+		{
+			if (hoverBackground is { } fill) return fill;
+			// A transparent face shows its parent. Mixing the transparent RGB channels would tint black.
+			if (background.A == 0)
+				background = Container is { BackgroundColor.A: > 0 } parent
+					? parent.BackgroundColor : PaletteColors.ContrastOn(foreground);
+			return background.Mix(foreground, Configuration.ControlDefaults.ButtonHoverMix);
 		}
 
 		/// <summary>
@@ -599,7 +616,10 @@ namespace SharpConsoleUI.Controls
 			// and paint all agree on the same single-line text. Without this an embedded \n reaches
 			// MarkupParser as U+000A and paints U+FFFD (◆), and the truncation helper mis-measures it.
 			string flatText = Helpers.TextSanitizer.FlattenNewlines(_text);
-			int buttonWidth = Width ?? (HorizontalAlignment == HorizontalAlignment.Stretch ? targetWidth : Math.Min(Parsing.MarkupParser.StripLength(flatText) + chrome, targetWidth));
+			// The layout counts the margins in a fixed width, so the button gets what is left between them.
+			int buttonWidth = HorizontalAlignment == HorizontalAlignment.Stretch && !Width.HasValue
+				? targetWidth
+				: Math.Min(Width ?? Parsing.MarkupParser.StripLength(flatText) + chrome, targetWidth);
 			buttonWidth = Math.Max(minWidth, buttonWidth);
 
 			int innerWidth = buttonWidth - chrome;

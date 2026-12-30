@@ -1,7 +1,10 @@
 # SharpConsoleUI
 
 <p align="center">
-  <img src="docs/images/logo.svg" alt="SharpConsoleUI Logo" width="400">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo.svg" alt="SharpConsoleUI" width="480">
+  </picture>
 </p>
 
 <p align="center">
@@ -23,35 +26,20 @@
   <a href="https://nickprotop.github.io/ConsoleEx/showcase.html">Showcase</a>
 </p>
 
-A Terminal Application Framework for .NET — the terminal, as an application surface.
+**A terminal application framework for .NET.** The terminal, as an application surface.
 
-Build complete applications with overlapping windows, a real compositor, and reactive
-component UI, rendered efficiently to any modern terminal. (The runtime ships as the
-`SharpConsoleUI` NuGet package.)
+Build complete applications that run in a terminal: overlapping windows, 47 controls, mouse, animation and
+real transparency, written in C#. They run on Linux, macOS and Windows, and over SSH.
 
-A single UI thread owns rendering and input; work that must not block it goes on
-a per-window background task, with built-in marshalling back to the UI
-thread. A DOM-based layout engine measures, arranges, and paints a tree of controls,
-including responsive panes and flexible grids with fixed, auto-sized, and proportional
-tracks, spans, and splitters. The compositor merges per-window buffers with per-cell
-alpha blending, so overlapping windows, animated backgrounds, and tween/easing
-animations all composite cleanly. A portal system for dropdowns, overlays, and toast
-notifications. 47 controls (including an embedded PTY terminal that runs a real shell,
-a video player, data tables, tree views, and markdown), a plugin architecture, and
-NativeAOT-ready.
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=DXEQlOmgL84"><img src="docs/images/showcase.webp" alt="Most people think terminals are just for text. Then the apps appear: a map of books, a game, a desktop. One .NET library." width="800"></a><br>
+  <strong><a href="https://www.youtube.com/watch?v=DXEQlOmgL84">Watch: every app in this video is one .NET library</a></strong><br>
+  Books, games, files, coding agents and a desktop over SSH, all built with SharpConsoleUI. One minute.
+</p>
 
-![SharpConsoleUI Demo](docs/images/examples/consoleex-matrix-background.gif)
+Also [used by](#used-by) Cratis, dotnet-skills, SharpMUTerm and other projects.
 
-### Watch it run
-
-| | |
-|:---:|:---:|
-| [![cxshell — a desktop in the terminal](https://img.youtube.com/vi/LOH_yuFBHss/mqdefault.jpg)](https://www.youtube.com/watch?v=LOH_yuFBHss)<br>**[cxshell — a desktop in the terminal](https://www.youtube.com/watch?v=LOH_yuFBHss)**<br>Start menu, taskbar, app manager, and other TUI apps running live inside its windows. | [![DemoApp showcase](https://img.youtube.com/vi/Oz8Yo50GfOs/mqdefault.jpg)](https://www.youtube.com/watch?v=Oz8Yo50GfOs)<br>**[DemoApp showcase](https://www.youtube.com/watch?v=Oz8Yo50GfOs)**<br>Windows, controls, markup, compositor effects and dialogs. |
-| [![Chronicle Workbench](https://img.youtube.com/vi/4jStrJD_EFU/mqdefault.jpg)](https://www.youtube.com/watch?v=4jStrJD_EFU)<br>**[Cratis Chronicle Workbench](https://www.youtube.com/watch?v=4jStrJD_EFU)**<br>A third-party product built on SharpConsoleUI. | [![SharpConsoleUI examples](https://img.youtube.com/vi/sl5C9jrJknM/mqdefault.jpg)](https://www.youtube.com/watch?v=sl5C9jrJknM)<br>**[Examples in action](https://www.youtube.com/watch?v=sl5C9jrJknM)**<br>A walkthrough of the example projects. |
-
----
-
-## What it is
+## Quick start
 
 See it before reading about it:
 
@@ -60,93 +48,97 @@ dotnet tool install -g cxdemo
 cxdemo
 ```
 
-That is the showcase running, not a recording of it: overlapping translucent
-windows compositing over a gradient, a data grid with in-cell editing, an HTML
-control rendering a real page with images, a terminal emulator with a shell in
-it, video, and the arcade games.
+Then build your own:
 
-SharpConsoleUI gives each window its own `CharacterBuffer`. A compositor merges
-them — with occlusion culling, per-cell Porter-Duff alpha blending, and a
-Measure→Arrange→Paint layout pipeline. A single UI thread owns rendering and
-input; work that must not block it goes on a per-window background task.
-Gradient backgrounds propagate through every transparent control automatically.
-
-Because rendering goes through a diff-based cell buffer rather than writing
-directly to stdout, the output is equally clean over a local terminal or an
-SSH connection — latency and flicker are determined by what actually changed,
-not by a full-screen repaint.
-
-This architecture makes things possible that other .NET terminal libraries
-don't do: transparent windows that blend with whatever is under them, animated
-desktop backgrounds, and compositor hooks for blur, fade, and custom effects.
-It is also what the exotic controls are built on: a canvas with a half-block
-pixel surface you draw into in memory, an HTML control that renders real web
-pages with images, video playback with Kitty graphics and cell-based fallbacks,
-and a terminal control with a real shell running inside it.
-
-Everything it draws ends at a [**console driver**](docs/DRIVERS.md): the layer that turns
-cells into bytes and terminal bytes back into keys and mouse events. One drives a real
-terminal; one drives nothing at all. That second one is not a stub — `HeadlessConsoleDriver`
-runs the full system with no terminal and no pty, which is what makes an app
-scriptable in CI, and what lets [**WebHost**](Examples/WebHost/README.md) run the demo
-unmodified in a browser: every frame rendered to PNG, every click and keystroke coming back
-as real input. The interface is public, so a third driver is yours to write.
-
-A running application can also be **inspected and driven from outside**, over a local
-socket: read the screen as text or as a PNG, read what the layout engine believes, ask why a
-control is the size it is, then send real keys and clicks. [**cxdbg**](docs/CXDBG.md)
-is the debugger that speaks it — `dotnet tool install -g cxdbg` — and the wire protocol
-underneath it is documented in [Debugging](docs/DEBUGGING.md), so a script or an agent can
-talk to an app directly.
-
-It's also [NativeAOT-compatible](docs/AOT.md) — the full control set runs as a
-self-contained native binary, verified on every push by a publish-and-run CI gate.
-
----
-
-## Features
-
-| Capability | Built on | More |
-|---|---|---|
-| Overlapping windows with drag, resize, minimize, maximize | Per-window buffers merged by a compositor | [Windows](docs/WINDOWS.md) |
-| Transparent windows and translucent controls | Per-cell alpha blending between window buffers | [Alpha Blending](docs/ALPHA_BLENDING.md) |
-| Blur, fade and custom post-processing | `PreBufferPaint` / `PostBufferPaint` hooks | [Compositor Effects](docs/COMPOSITOR_EFFECTS.md) |
-| Hidden regions cost nothing to render | Occlusion culling in the compositor | [Rendering Pipeline](docs/RENDERING_PIPELINE.md) |
-| Dropdowns and overlays that escape their window | Portal system | [Portals](docs/PORTAL_SYSTEM.md) |
-| A per-window background task | A UI thread model with marshalling | [Threading & Async](docs/THREADING_AND_ASYNC.md) |
-| A real shell running inside a control | PTY-backed terminal emulator | [Examples](docs/EXAMPLES.md) |
-| Video playback, not still frames | Kitty graphics with cell-based fallback | [Video Playback](docs/VIDEO_PLAYBACK.md) |
-| Animated desktop backgrounds | Gradient and pattern compositing | [Desktop Background](docs/DESKTOP_BACKGROUND.md) |
-| Themes, controls, windows and services as plugins | Plugin architecture | [Plugins](docs/PLUGINS.md) |
-| The composed desktop is a buffer, not a stream of escapes | `ConsoleBuffer` sits between the compositor and the device, so the app never writes to a terminal directly | [Rendering Pipeline](docs/RENDERING_PIPELINE.md) |
-| Anything that accepts cells can be the display | `IConsoleDriver` — a terminal, a headless buffer, or a browser canvas | [Drivers](docs/DRIVERS.md) · [WebHost](Examples/WebHost/README.md) |
-| The same app with no terminal at all | Headless driver + a hosted or background loop | [Drivers](docs/DRIVERS.md) |
-| Inspect and drive a running app from outside | Diagnostics socket — text, PNG, layout tree, real input | [Debugging](docs/DEBUGGING.md) |
-| Export a window, a region or the desktop | `ICellSurface` → PNG, TGA, JPEG, ANSI or markup | [Screen Export](docs/EXPORT.md) |
-
-What makes this work is *where* the blending happens: between per-window buffers, during
-compositing, rather than inside a single shared one. That is what overlapping translucent
-windows and compositor effects are built on, and it is the reason they cost nothing until a
-cell actually changes. [Why SharpConsoleUI](https://nickprotop.github.io/ConsoleEx/docs/WHY.html)
-explains the architecture, and is candid about what the framework is not.
-
----
-
-## Requirements
-
-| Platform | Minimum version |
-|----------|----------------|
-| **.NET** | 8.0 or later |
-| **Windows** | Windows 10 (1511+) / Server 2016+ |
-| **Linux** | Any modern distribution with a terminal supporting 24-bit color |
-| **macOS** | macOS 10.15+ |
-
----
-
-## Quick start
-```shell
+```bash
 dotnet add package SharpConsoleUI
 ```
+
+```csharp
+using SharpConsoleUI;
+using SharpConsoleUI.Builders;
+using SharpConsoleUI.Controls;
+using SharpConsoleUI.Core;
+using SharpConsoleUI.Drivers;
+
+var system = new ConsoleWindowSystem(new NetConsoleDriver(RenderMode.Buffer));
+var samples = new double[136];
+
+var chart = Controls.Chart()
+    .WithPlotType(ChartPlotType.Area)
+    .WithRenderMode(ChartRenderMode.Braille)
+    .WithYRange(0, 100)
+    .AddSeries("requests", Color.Cyan1, samples)
+    .Build();
+
+new WindowBuilder(system).WithTitle("Requests per second").WithSize(74, 15).AtPosition(1, 1)
+    .AddControl(chart)
+    .WithWindowThreadOnUI(async (window, stop) =>
+    {
+        for (int i = 0; !stop.IsCancellationRequested; i++)
+        {
+            Array.Copy(samples, 1, samples, 0, samples.Length - 1);
+            samples[^1] = 50 + 32 * Math.Sin(i / 11.0) + Random.Shared.Next(-6, 6);
+            chart.Series[0].SetValues(samples);    // the chart redraws itself
+            await Task.Delay(50, stop);
+        }
+    })
+    .BuildAndShow();
+
+new WindowBuilder(system).WithTitle("Glass").WithSize(34, 7).AtPosition(34, 7)
+    .WithBackgroundColor(new Color(40, 90, 200, 150))    // 150 of 255: see-through
+    .AddControl(Controls.Markup("The chart moves [bold]behind[/] me.")
+        .WithMargin(1, 1, 1, 1).Build())
+    .AddControl(Controls.Button("Say hello").WithMargin(1, 0, 0, 0)
+        .OnClick((_, _) => system.ToastService.Show("Hello!", NotificationSeverity.Success))
+        .Build())
+    .BuildAndShow();
+
+system.Run();
+```
+
+This is what it draws. The chart is live, and keeps moving behind the blue window, wherever you drag it:
+
+![A live chart, and a see-through window in front of it with the chart moving behind](docs/images/quickstart.webp)
+
+Next: the [tutorials](https://nickprotop.github.io/ConsoleEx/docs/tutorials/README.html), or a
+[project template](#project-templates) with everything in place.
+
+---
+
+## Highlights
+
+![A video plays in a window, over an animated desktop, in a terminal](docs/images/examples/consoleex-matrix-background.webp)
+
+A video player, in a window, over an animated desktop. In a terminal.
+
+- **[Real windows](docs/WINDOWS.md):** drag, resize, minimize and maximize them, with [per-cell transparency](docs/ALPHA_BLENDING.md) between them.
+- **[47 controls](#controls):** tables, trees, forms, charts, a code editor, Markdown, menus, and a terminal with a real shell inside.
+- **[Pixels](docs/controls/CanvasControl.md), images and [video](docs/VIDEO_PLAYBACK.md):** a canvas with twice the vertical resolution, and Kitty graphics where the terminal has them.
+- **[Tests without a terminal](#test-your-ui-without-a-terminal):** the whole application runs headless: type, click and check the screen, also in CI.
+- **[A debugger](tools/cxdbg/README.md):** `cxdbg` attaches to a running application, and shows its screen, its layout and why a control has its size.
+- **[One native file](docs/AOT.md):** NativeAOT is checked on every push.
+
+More to watch: [cxshell, a desktop in the terminal](https://www.youtube.com/watch?v=LOH_yuFBHss) · [the DemoApp](https://www.youtube.com/watch?v=Oz8Yo50GfOs) ·
+[Cratis Chronicle Workbench](https://www.youtube.com/watch?v=4jStrJD_EFU), a product built on it ·
+[the examples](https://www.youtube.com/watch?v=sl5C9jrJknM)
+
+---
+
+## Is it for you?
+
+- **Yes,** if you are building an application that stays open: a dashboard, an editor, a client, a monitor, a tool for a server.
+- **No,** if you want colors, a table or a progress bar in a command-line tool. [Spectre.Console](https://spectreconsole.net) does that better.
+- **Think about it,** if a large community matters most to you. [Terminal.Gui](https://github.com/gui-cs/Terminal.Gui) is older, and has more people around it.
+
+More, just as honest: [Why SharpConsoleUI](https://nickprotop.github.io/ConsoleEx/docs/WHY.html).
+
+---
+
+## Going further
+
+### A taskbar, a start menu and a gradient
+
 ```csharp
 using SharpConsoleUI;
 using SharpConsoleUI.Builders;
@@ -184,7 +176,9 @@ windowSystem.AddWindow(window);
 windowSystem.Run();
 ```
 
-A window can have a loop of its own. This one runs on the UI thread, so it changes controls directly, and
+### A window with its own loop
+
+This loop runs on the UI thread, so it changes controls directly, and
 `await` keeps the screen alive:
 
 ```csharp
@@ -243,6 +237,17 @@ dotnet new tui-workbench -n MyTool     # Menu, file tree, code editor, 100,000-r
 cd MyApp && dotnet run
 ```
 
+### AI assistants
+
+An assistant can build a terminal application and check its own work: it starts the program without a terminal,
+reads the screen, presses keys and looks again.
+
+- **[The skill](skills/sharpconsoleui/SKILL.md)** has the rules, working examples and that loop. Copy
+  `skills/sharpconsoleui` into your project's skills folder, or install it with
+  [dotnet-skills](https://github.com/managedcode/dotnet-skills): `dotnet skills install sharpconsoleui`.
+- **The [templates](docs/TEMPLATES.md)** carry an `AGENTS.md`, and start without a terminal with `--headless`.
+- **[llms.txt](https://nickprotop.github.io/ConsoleEx/llms.txt)** lists the whole documentation, one line a page.
+
 ### Desktop distribution (schost)
 
 Package your app so end users can double-click to launch — no terminal knowledge required.
@@ -260,154 +265,170 @@ See the [schost guide](https://nickprotop.github.io/ConsoleEx/docs/SCHOST.html) 
 
 ## Built with SharpConsoleUI
 
-### cxagent — terminal AI coding agent
+**[cxshell](https://github.com/nickprotop/cxshell)**, a desktop in your terminal
 
-![cxagent](docs/images/examples/cxagent-session.png)
+[![cxshell](docs/images/examples/cxshell-desktop.png)](https://github.com/nickprotop/cxshell)
 
-Give it a goal in plain language: it reads your files, works out what to change, and changes them — with permission-gated file, shell and HTTP tools, sub-agent reports, and a live session panel. Bring your own model (Ollama, any OpenAI-compatible endpoint, or Anthropic).
-[github.com/nickprotop/cxagent](https://github.com/nickprotop/cxagent)
+Start menu, taskbar, movable windows and an app store. Other terminal apps run inside its windows: above, LazyDotIDE, cxtop and cxgpu, each live in its own. Made for SSH: a real desktop on a remote machine, without X11.
 
-### cxshell — a desktop in your terminal
+<table>
+<tr>
+<td width="50%" valign="top">
 
-![cxshell](docs/images/examples/cxshell-desktop.png)
+**[cxagent](https://github.com/nickprotop/cxagent)**
 
-Start menu, taskbar, system tray, movable windows and an app store, with built-in apps for files, settings and a terminal. Other TUI apps run inside its windows — above, LazyDotIDE, cxtop and cxgpu are each hosted live in their own window. Made for SSH: a real desktop on a remote machine without a single pixel of X11.
-[github.com/nickprotop/cxshell](https://github.com/nickprotop/cxshell)
+<a href="https://github.com/nickprotop/cxagent"><img src="docs/images/examples/cxagent-session.png" alt="cxagent" width="100%"></a>
 
-### LazyCaddy — Caddy server dashboard
+An AI coding agent. It asks before it changes a file or runs a command, and works with Ollama, any OpenAI-compatible endpoint, or Anthropic.
 
-Read and edit a running [Caddy](https://caddyserver.com/) server through its admin API: routes, handler chains, TLS certificates, upstream health and a visual routing map. Every change is atomic and snapshotted first, so nothing is one-way.
-[github.com/nickprotop/lazycaddy](https://github.com/nickprotop/lazycaddy)
+</td>
+<td width="50%" valign="top">
 
-### CXPost — terminal email client
+**[cxbooks](https://github.com/nickprotop/cxbooks)**
 
-![CXPost](docs/images/examples/cxpost-dashboard.png)
+<a href="https://github.com/nickprotop/cxbooks"><img src="docs/images/examples/cxbooks-search.png" alt="cxbooks" width="100%"></a>
 
-Multi-account IMAP/SMTP, conversation threading, HTML rendering, attachments, offline cache.
-[github.com/nickprotop/cxpost](https://github.com/nickprotop/cxpost)
+Search your books and documents, and see where in each book a word is. Full-text search by [LeanCorpus](https://github.com/jordansrowles/LeanCorpus).
 
-### cxtop — system monitor
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
 
-![cxtop](docs/images/examples/cxtop-screenshot.png)
+**[LazyDotIDE](https://github.com/nickprotop/lazydotide)**
 
-htop/btop-inspired. Hardware identity dashboard, sparkline graphs, process management. Cross-platform.
-[github.com/nickprotop/cxtop](https://github.com/nickprotop/cxtop)
+<a href="https://github.com/nickprotop/lazydotide"><img src="docs/images/examples/lazydotide-intellisense.png" alt="LazyDotIDE" width="100%"></a>
 
-### cxnet — network throughput monitor
+A .NET IDE: IntelliSense through LSP, a built-in terminal, and git. Works over SSH and in containers.
 
-![cxnet](docs/images/examples/cxnet-demo.gif)
+</td>
+<td width="50%" valign="top">
 
-Live download/upload Braille waveforms, session peaks and daily totals, per-interface pickers, a speed-reactive border — over an alpha-blended, animated desktop background. Cross-platform.
-[github.com/nickprotop/cxnet](https://github.com/nickprotop/cxnet)
+**[ServerHub](https://github.com/nickprotop/ServerHub)**
 
-### cxgpu — multi-vendor GPU monitor
+<a href="https://github.com/nickprotop/ServerHub"><img src="docs/images/examples/serverhub-main.png" alt="ServerHub" width="100%"></a>
 
-![cxgpu](docs/images/examples/cxgpu-overview.png)
+A Linux server control panel with 14 widgets: CPU, memory, disk, network, Docker, systemd.
 
-NVIDIA and AMD side by side. Live gauges with Braille sparkline history, a multi-GPU fleet dashboard, a process tree with signal actions, throttle detection, and Prometheus metrics.
-[github.com/nickprotop/cxgpu](https://github.com/nickprotop/cxgpu)
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
 
-### LazyDotIDE — a .NET IDE in the terminal
+**[CXPost](https://github.com/nickprotop/cxpost)**
 
-![LazyDotIDE with IntelliSense](docs/images/examples/lazydotide-intellisense.png)
+<a href="https://github.com/nickprotop/cxpost"><img src="docs/images/examples/cxpost-dashboard.png" alt="CXPost" width="100%"></a>
 
-LSP-powered IntelliSense, built-in PTY terminal, git integration.
-Works over SSH and in containers.
-[github.com/nickprotop/lazydotide](https://github.com/nickprotop/lazydotide)
+An email client: several IMAP accounts, conversations, HTML mail, attachments, and an offline cache.
 
-### ServerHub — Linux server control panel
+</td>
+<td width="50%" valign="top">
 
-![ServerHub Dashboard](docs/images/examples/serverhub-main.png)
+**[CXFiles](https://github.com/nickprotop/cxfiles)**
 
-14 monitoring widgets. Real-time CPU, memory, disk, network, Docker, systemd.
-[github.com/nickprotop/ServerHub](https://github.com/nickprotop/ServerHub)
+<a href="https://github.com/nickprotop/cxfiles"><img src="docs/images/examples/cxfiles-screenshot.png" alt="CXFiles" width="100%"></a>
 
-### CXFiles — terminal file manager
+A file manager with a folder tree, tabs, details, image preview, and trash support.
 
-![CXFiles](docs/images/examples/cxfiles-screenshot.png)
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
 
-Explorer-style three-pane layout with folder tree, file list, and detail panel. Tabs, image preview with Kitty graphics protocol, properties dialog, trash support.
-[github.com/nickprotop/cxfiles](https://github.com/nickprotop/cxfiles)
+**[cxtop](https://github.com/nickprotop/cxtop)**
 
-### LazyNuGet — NuGet package manager TUI
+<a href="https://github.com/nickprotop/cxtop"><img src="docs/images/examples/cxtop-screenshot.png" alt="cxtop" width="100%"></a>
 
-![LazyNuGet](docs/images/examples/lazynuget-dashboard.png)
+A system monitor inspired by htop and btop: hardware, graphs, and processes. Cross-platform.
 
-lazygit-inspired. Browse, update, install, search NuGet.org. Cross-platform.
-[github.com/nickprotop/lazynuget](https://github.com/nickprotop/lazynuget)
+</td>
+<td width="50%" valign="top">
+
+**[cxgpu](https://github.com/nickprotop/cxgpu)**
+
+<a href="https://github.com/nickprotop/cxgpu"><img src="docs/images/examples/cxgpu-overview.png" alt="cxgpu" width="100%"></a>
+
+A monitor for NVIDIA and AMD cards side by side: gauges, history, processes, and Prometheus metrics.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**[cxnet](https://github.com/nickprotop/cxnet)**
+
+<a href="https://github.com/nickprotop/cxnet"><img src="docs/images/examples/cxnet-demo.webp" alt="cxnet" width="100%"></a>
+
+A network monitor: live waveforms, session peaks, and daily totals, over an animated desktop.
+
+</td>
+<td width="50%" valign="top">
+
+**[LazyNuGet](https://github.com/nickprotop/lazynuget)**
+
+<a href="https://github.com/nickprotop/lazynuget"><img src="docs/images/examples/lazynuget-dashboard.png" alt="LazyNuGet" width="100%"></a>
+
+A NuGet package manager inspired by lazygit: browse, update, install, and search NuGet.org.
+
+</td>
+</tr>
+</table>
+
+And **[LazyCaddy](https://github.com/nickprotop/lazycaddy)**, a dashboard for a running [Caddy](https://caddyserver.com/) server: routes, TLS certificates, upstream health and a visual routing map. A snapshot is taken before every change.
 
 ---
 
 ### Used by
 
-#### Cratis CLI — Chronicle Workbench
-
-Interactive TUI dashboard for the [Chronicle](https://github.com/Cratis/Chronicle) event-sourcing platform. Live-updating views for observers, jobs, projections, event types, failed partitions, and more. Invoked via `cratis chronicle workbench`.
-[github.com/Cratis/cli](https://github.com/Cratis/cli)
-
-#### dotnet-skills — installable .NET skill catalog
-
-Interactive CLI for managing skills across AI coding tools (Codex, Claude Code, GitHub Copilot, Gemini). By [ManagedCode](https://github.com/managedcode).
-[github.com/managedcode/dotnet-skills](https://github.com/managedcode/dotnet-skills)
-
-#### SharpMUTerm — MU* terminal client
-
-Cross-platform TUI client for MUSH/MUCK/MUD worlds: telnet negotiation, ANSI/MXP/Pueblo parsing, Lua scripting, and inline Kitty-protocol graphics. Split panes, tabs and resizable windows on SharpConsoleUI; renders its own documentation screenshots through the `HeadlessConsoleDriver`. By [SharpMUSH](https://github.com/SharpMUSH).
-[github.com/SharpMUSH/SharpMUTerm](https://github.com/SharpMUSH/SharpMUTerm)
-
-#### CxSql — terminal SQL client
-
-Cross-platform database client bringing a Navicat-like management workflow to the terminal. A heavy user of the data-grid surface: `ITableDataSource` virtualization, modal dialogs, portals, and the result-grid filter. By [dameng324](https://github.com/dameng324).
-[github.com/dameng324/CxSql](https://github.com/dameng324/CxSql)
-
-#### WinASM65 — 6502 assembler and monitor
-
-Assembler for 6502 based systems with an interactive monitor: a file tree, a tabbed source editor with its own 6502 syntax highlighter and a listing gutter, and a RAM pane fed by emulator write watchpoints rather than polling. Drives Mesen2 and MesenCE over a Lua bridge. By [CodewinBzn](https://github.com/CodewinBzn).
-[github.com/CodewinBzn/WinASM65](https://github.com/CodewinBzn/WinASM65)
-
-#### besm6.net: BESM-6 emulator
-
-The console of a Soviet BESM-6 computer: registers, memory, lamps, printers, punch cards and the job queue of its operating system, with a code editor that highlights BESM-6 assembler. Tests its UI with the `HeadlessConsoleDriver`. By [EntityFX](https://github.com/EntityFX).
-[github.com/EntityFX/besm6.net](https://github.com/EntityFX/besm6.net)
-
-#### anya-assistant: personal AI assistant
-
-A Russian-language assistant for everyday tasks. Its terminal chat is built on `ChatTranscriptControl`, with Markdown answers, input history and command suggestions. By [anya27007](https://github.com/anya27007).
-[github.com/anya27007/anya-assistant](https://github.com/anya27007/anya-assistant)
-
-#### qairt-tui — Snapdragon NPU model runner
-
-Keyboard-driven .NET 10 console for taking HuggingFace models onto a Qualcomm Snapdragon X2 Elite NPU via the `geniex` runtime — find, convert, pull, chat, serve, and benchmark. Self-contained win-arm64/x64 releases, built on compositor windows, dialogs, toasts, and markup. By [Forrest Technologies](https://github.com/Forrest-Technologies).
-[github.com/Forrest-Technologies/geniex-qairt-tools](https://github.com/Forrest-Technologies/geniex-qairt-tools)
+- **[Cratis CLI](https://github.com/Cratis/cli):** the Workbench of the [Chronicle](https://github.com/Cratis/Chronicle) event sourcing platform.
+- **[dotnet-skills](https://github.com/managedcode/dotnet-skills):** a catalog of .NET skills for AI coding tools, by ManagedCode.
+- **[SharpMUTerm](https://github.com/SharpMUSH/SharpMUTerm):** a client for MUSH, MUCK and MUD worlds, by SharpMUSH.
+- **[CxSql](https://github.com/dameng324/CxSql):** a database client, by dameng324.
+- **[WinASM65](https://github.com/CodewinBzn/WinASM65):** a 6502 assembler with an interactive monitor, by CodewinBzn.
+- **[besm6.net](https://github.com/EntityFX/besm6.net):** an emulator of the Soviet BESM-6 computer, by EntityFX.
+- **[anya-assistant](https://github.com/anya27007/anya-assistant):** a personal AI assistant in Russian, by anya27007.
+- **[qairt-tui](https://github.com/Forrest-Technologies/geniex-qairt-tools):** runs AI models on Snapdragon NPUs, by Forrest Technologies.
 
 ---
 
 ## Controls
 
-47 built-in controls, including:
+![One window with a chart, a heatmap, a form, a tree, a code editor, a pixel drawing, a table and bars, each titled with its name](docs/images/examples/control-board.png)
 
-**Input:** Button, Checkbox, Prompt, MultilineEdit (syntax highlighting, ~64 languages),
-Slider, RangeSlider, DatePicker, TimePicker, Dropdown, Menu, Toolbar
+One window, from [an example you can run](Examples/ControlBoard/Board.cs). There are 47 controls:
 
-**Display:** MarkupControl (Spectre-compatible markup everywhere), FigletControl,
-LogViewer, SpectreRenderableControl, Chart, LineGraph, SparklineControl, BarGraph
+- **Show data:** tables with sorting, filters and editing in the cell, trees, lists, charts, sparklines
+- **Ask for something:** text, dates, times, sliders, dropdowns, checkboxes, whole forms
+- **Write and read:** a code editor for about 64 languages, Markdown, web pages, logs
+- **Arrange:** grids, tabs, splitters, scrolling panels, menus, toolbars, a navigation pane
+- **Draw and play:** a pixel canvas, images, video, a terminal with a real shell
 
-**Layout:** NavigationView (WinUI-inspired, responsive), TabControl,
-HorizontalGrid, ScrollablePanel, ScrollbarControl (standalone, can drive multiple views),
-SplitterControl, StatusBarControl
+**[See them all, with a page each](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html)**
 
-**Drawing:** CanvasControl (30+ cell primitives, plus `PixelSurface` for half-block pixel art at double vertical resolution), ImageControl (Kitty graphics protocol + half-block fallback),
-VideoControl (FFmpeg — Kitty graphics + half-block/ASCII/braille fallbacks), TerminalControl (PTY, Linux)
+---
 
-Images decode as PNG, JPEG, BMP, GIF and TGA, identified by content rather than by file
-extension. TIFF is not decodable at all: images often arrive from somewhere the application does
-not control, and TIFF decoders have carried two heap out-of-bounds writes and a header that never
-terminates, so no TIFF decoder is linked into the library.
+## How it works
 
-**Selection:** ListControl, TableControl (virtual data, 10k+ rows, sort, filter,
-inline edit), TreeTableControl (nested rows, tree-aware sort and filter), TreeControl
+Every window draws into its own buffer, and a compositor merges them, the way a desktop does. That is why windows can
+overlap, be see-through, and blur or fade what is under them. Only the cells that changed are sent to the terminal, so
+it stays quick over SSH.
 
-Full reference: [nickprotop.github.io/ConsoleEx/docs/CONTROLS.html](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html)
+One UI thread draws and handles input, and slow work runs in the background. What finally shows the screen is a
+replaceable driver: a real terminal, nothing at all in tests, or [a browser](Examples/WebHost/README.md).
+
+More: [the rendering pipeline](https://nickprotop.github.io/ConsoleEx/docs/RENDERING_PIPELINE.html) · [threading](https://nickprotop.github.io/ConsoleEx/docs/THREADING_AND_ASYNC.html) ·
+[drivers](https://nickprotop.github.io/ConsoleEx/docs/DRIVERS.html)
+
+---
+
+## Requirements
+
+| Platform | Minimum version |
+|----------|----------------|
+| **.NET** | 8.0 or later |
+| **Windows** | Windows 10 (1511+) / Server 2016+ |
+| **Linux** | Any modern distribution with a terminal supporting 24-bit color |
+| **macOS** | macOS 10.15+ |
 
 ---
 
@@ -415,32 +436,16 @@ Full reference: [nickprotop.github.io/ConsoleEx/docs/CONTROLS.html](https://nick
 
 | | |
 |---|---|
-| [Get Started](https://nickprotop.github.io/ConsoleEx/docs/BUILDERS.html) | Fluent builder API reference |
-| [Tutorials](https://nickprotop.github.io/ConsoleEx/docs/tutorials/README.html) | Three step-by-step tutorials |
-| [Controls](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html) | All 47 controls |
-| [Examples](https://nickprotop.github.io/ConsoleEx/docs/EXAMPLES.html) | 20+ runnable example projects |
-| [Alpha Blending](https://nickprotop.github.io/ConsoleEx/docs/ALPHA_BLENDING.html) | Transparent windows & TransparencyBrush |
-| [Rendering Pipeline](docs/RENDERING_PIPELINE.md) | The layers a frame passes through: DOM layout, compositor, buffers, driver |
-| [Compositor Effects](https://nickprotop.github.io/ConsoleEx/docs/COMPOSITOR_EFFECTS.html) | PreBufferPaint / PostBufferPaint |
-| [Video Playback](https://nickprotop.github.io/ConsoleEx/docs/VIDEO_PLAYBACK.html) | VideoControl reference |
-| [Panel System](https://nickprotop.github.io/ConsoleEx/docs/PANELS.html) | Taskbar, Start Menu, Clock |
-| [Desktop Background](https://nickprotop.github.io/ConsoleEx/docs/DESKTOP_BACKGROUND.html) | Gradients, patterns, animations |
-| [Plugins](https://nickprotop.github.io/ConsoleEx/docs/PLUGINS.html) | Extending the framework |
-| [State Services](https://nickprotop.github.io/ConsoleEx/docs/STATE-SERVICES.html) | All 11 built-in services |
-| [Notifications](https://nickprotop.github.io/ConsoleEx/docs/NOTIFICATIONS.html) | Corner toasts (ToastService) + modal notifications |
-| [Dialogs](docs/DIALOGS.md) | Standalone Confirm / Prompt / Progress dialogs + file and system dialogs |
-| [Composable Flows](docs/FLOWS.md) | Multi-step wizards + FlowContext over the dialog primitives |
-| [Logging](docs/LOGGING.md) | The log service, LogViewerControl, file output, and the two-way Microsoft.Extensions.Logging bridge |
-| [Debugging](docs/DEBUGGING.md) | Inspect and drive a running app over a socket — snapshot, PNG, layout tree, real input |
-| [Drivers & Render Modes](docs/DRIVERS.md) | The driver, buffered rendering, and running headless |
-| [Screen Export](docs/EXPORT.md) | A window, a region or the desktop, as an image or text |
-| [Threading & Async](docs/THREADING_AND_ASYNC.md) | The UI thread model, async events, and the unresponsive watchdog |
-| [NativeAOT](docs/AOT.md) | AOT compatibility, the CI smoke gate, and the HtmlControl caveat |
-| [Clipboard, Copy & Paste](docs/CLIPBOARD.md) | OSC 52 remote copy (works over SSH), bracketed paste, and configuration |
-| [Benchmarks](docs/benchmarks/README.md) | Headless BenchmarkDotNet regression suite + baseline (distinct from the live `BenchmarkApp` showcase) |
-| [Themes](https://nickprotop.github.io/ConsoleEx/docs/THEMES.html) | Built-in and custom themes |
-| [Why SharpConsoleUI](https://nickprotop.github.io/ConsoleEx/docs/WHY.html) | What it is, what it is not |
-| [API Reference](https://nickprotop.github.io/ConsoleEx/api/index.html) | Full API docs |
+| [Tutorials](https://nickprotop.github.io/ConsoleEx/docs/tutorials/README.html) | From an empty project to a running application |
+| [Controls](https://nickprotop.github.io/ConsoleEx/docs/CONTROLS.html) | All 47, with a page each |
+| [Examples](https://nickprotop.github.io/ConsoleEx/docs/EXAMPLES.html) | The example projects, and what each one shows |
+| [Themes](https://nickprotop.github.io/ConsoleEx/docs/THEMES.html) | Built-in themes, and your own |
+| [Threading and async](https://nickprotop.github.io/ConsoleEx/docs/THREADING_AND_ASYNC.html) | The UI thread, and how to keep slow work off it |
+| [Drivers](https://nickprotop.github.io/ConsoleEx/docs/DRIVERS.html) | Running without a terminal, for tests |
+| [cxdbg](https://nickprotop.github.io/ConsoleEx/docs/CXDBG.html) | The debugger |
+| [API reference](https://nickprotop.github.io/ConsoleEx/api/index.html) | Every public type |
+
+**[All the guides](https://nickprotop.github.io/ConsoleEx/docs/index.html)**, by subject.
 
 ---
 
@@ -451,24 +456,45 @@ MIT — [Nikolaos Protopapas](https://github.com/nickprotop), a
 
 SharpConsoleUI is an independent project.
 
+## Contributors
+
+<p>
+  <a href="https://github.com/DerPeit"><img src="https://github.com/DerPeit.png?size=120" width="60" height="60" alt="DerPeit" title="DerPeit"></a>
+  <a href="https://github.com/HarryCordewener"><img src="https://github.com/HarryCordewener.png?size=120" width="60" height="60" alt="HarryCordewener" title="HarryCordewener"></a>
+  <a href="https://github.com/3x0dv5"><img src="https://github.com/3x0dv5.png?size=120" width="60" height="60" alt="3x0dv5" title="3x0dv5"></a>
+  <a href="https://github.com/OzeroHAX"><img src="https://github.com/OzeroHAX.png?size=120" width="60" height="60" alt="OzeroHAX" title="OzeroHAX"></a>
+  <a href="https://github.com/joezearing"><img src="https://github.com/joezearing.png?size=120" width="60" height="60" alt="joezearing" title="joezearing"></a>
+  <a href="https://github.com/changlv"><img src="https://github.com/changlv.png?size=120" width="60" height="60" alt="changlv" title="changlv"></a>
+  <a href="https://github.com/voida6"><img src="https://github.com/voida6.png?size=120" width="60" height="60" alt="voida6" title="voida6"></a>
+  <a href="https://github.com/FilipNowakowicz"><img src="https://github.com/FilipNowakowicz.png?size=120" width="60" height="60" alt="FilipNowakowicz" title="FilipNowakowicz"></a>
+  <a href="https://github.com/borasarii"><img src="https://github.com/borasarii.png?size=120" width="60" height="60" alt="borasarii" title="borasarii"></a>
+  <a href="https://github.com/nourddinak"><img src="https://github.com/nourddinak.png?size=120" width="60" height="60" alt="nourddinak" title="nourddinak"></a>
+  <a href="https://github.com/sarthakshetty94"><img src="https://github.com/sarthakshetty94.png?size=120" width="60" height="60" alt="sarthakshetty94" title="sarthakshetty94"></a>
+  <a href="https://github.com/Pybsama"><img src="https://github.com/Pybsama.png?size=120" width="60" height="60" alt="Pybsama" title="Pybsama"></a>
+  <a href="https://github.com/GrampHoang"><img src="https://github.com/GrampHoang.png?size=120" width="60" height="60" alt="GrampHoang" title="GrampHoang"></a>
+  <a href="https://github.com/nanov"><img src="https://github.com/nanov.png?size=120" width="60" height="60" alt="nanov" title="nanov"></a>
+</p>
+
+- **[DerPeit](https://github.com/DerPeit):** TreeTableControl and the extensible TableControl it stands on, scrolling, focus and panel fixes, a private security report
+- **[HarryCordewener](https://github.com/HarryCordewener):** editor scrolling, line breaking rules, mouse events, tabs, syntax styles, and image renderers of your own
+- **[3x0dv5](https://github.com/3x0dv5):** a safe start and end on any terminal, the clipboard on Linux, a log viewer that follows, terminals without color, compact title buttons for rounded windows, buttons that react to the mouse and to a key's release
+- **[OzeroHAX](https://github.com/OzeroHAX):** streaming Markdown without growing memory, and scroll notifications
+- **[joezearing](https://github.com/joezearing):** selecting many table rows with mouse and keyboard, column sizes, scrollbars, a thread safety fix
+- **[changlv](https://github.com/changlv):** Chinese text and wide characters, theme colors and roles, spinners, markup, and dozens of ideas and reports
+- **[voida6](https://github.com/voida6):** containers that dispose their children when they are removed
+- **[FilipNowakowicz](https://github.com/FilipNowakowicz):** the folder picker opens the right folder
+- **[borasarii](https://github.com/borasarii):** tabs that fill their page with their color
+- **[nourddinak](https://github.com/nourddinak):** no more strange titles inside tmux
+- **[sarthakshetty94](https://github.com/sarthakshetty94):** a Windows console that stays as it was when a program stops early
+- **[Pybsama](https://github.com/Pybsama):** the selected row stays in view when a table, list or tree gets shorter
+- **[GrampHoang](https://github.com/GrampHoang):** a tree whose scrollbar no longer covers the end of its widest rows
+- **[nanov](https://github.com/nanov):** a fix for a crash on Macs with Apple processors
+
+Thanks also to those who reported problems and proposed ideas: [krokots](https://github.com/krokots), [davidkudera](https://github.com/davidkudera), [wokket](https://github.com/wokket), [richardcarrmaker](https://github.com/richardcarrmaker), [CarrnellTech](https://github.com/CarrnellTech), [alex09x](https://github.com/alex09x) and [sqlnew](https://github.com/sqlnew).
+
+Want to join them? Start with a [good first issue](https://github.com/nickprotop/ConsoleEx/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) and [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Acknowledgments
-
-**Contributors**
-
-- [@changlv](https://github.com/changlv) — CJK and wide-character handling, theme derivation and
-  control colour roles, markup and CollapsiblePanel behaviour
-- [@DerPeit](https://github.com/DerPeit) — TreeTableControl and the extensible TableControl it
-  stands on, scrolling, focus and panel fixes, a private security report
-- [@OzeroHAX](https://github.com/OzeroHAX) — MarkupControl parse-cache lifetime: obsolete
-  documents are released when content is replaced, which is what streaming Markdown does on
-  every token
-- [@joezearing](https://github.com/joezearing) — mouse input decoding, column sizing, scrollbars
-- [@3x0dv5](https://github.com/3x0dv5) — LogViewerControl auto-follow, no-colour terminal handling
-- [@HarryCordewener](https://github.com/HarryCordewener) — TabControl header overflow: the active
-  tab stays visible when the header row runs out of room
-- [@nanov](https://github.com/nanov) — macOS ARM64 ioctl crash fix
-
-**Prior art and analysis**
 
 - [Spectre.Console](https://github.com/spectreconsole/spectre.console) integration via SpectreRenderableControl
 - Unix raw I/O approach inspired by [Terminal.Gui v2](https://github.com/gui-cs/Terminal.Gui)

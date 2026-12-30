@@ -30,9 +30,12 @@ namespace SharpConsoleUI.Controls;
 internal sealed class TableColumnWidthCalculator
 {
 	private readonly TextMeasurementCache _measurementCache;
-	private int[]? _cachedWidths;
-	private int _cachedForWidth = -1;
-	private int _cachedScrollBucket = -1;
+
+	// One object, replaced as a whole: another thread may drop it at any moment while a frame is drawn.
+	private volatile CachedWidths? _cached;
+	private int _invalidations;
+
+	private sealed record CachedWidths(int[] Widths, int AvailableWidth, int ScrollBucket, int? FullHeightRow);
 
 	/// <summary>Creates a calculator measuring text through the table's own cache.</summary>
 	internal TableColumnWidthCalculator(TextMeasurementCache measurementCache)
@@ -43,9 +46,8 @@ internal sealed class TableColumnWidthCalculator
 	/// <summary>Drops the cached widths so the next paint measures again.</summary>
 	internal void Invalidate()
 	{
-		_cachedWidths = null;
-		_cachedForWidth = -1;
-		_cachedScrollBucket = -1;
+		Interlocked.Increment(ref _invalidations);
+		_cached = null;
 	}
 
 	/// <summary>
@@ -63,8 +65,10 @@ internal sealed class TableColumnWidthCalculator
 
 		// Check cache - invalidate on significant scroll change
 		int scrollBucket = layout.ScrollOffset / Math.Max(1, layout.VisibleRowCount / 2);
-		if (useCache && _cachedWidths != null && _cachedForWidth == layout.AvailableWidth && _cachedScrollBucket == scrollBucket)
-			return _cachedWidths;
+		int invalidations = Volatile.Read(ref _invalidations);
+		if (useCache && _cached is { } cached && cached.AvailableWidth == layout.AvailableWidth
+			&& cached.ScrollBucket == scrollBucket && cached.FullHeightRow == layout.FullHeightRow)
+			return cached.Widths;
 
 		int separatorOverhead = layout.HasBorder ? (colCount + 1)
 			: (layout.ColumnSeparator.HasValue ? Math.Max(0, colCount - 1) * layout.SeparatorWidth : 0);
@@ -74,9 +78,9 @@ internal sealed class TableColumnWidthCalculator
 		var widths = new int[colCount];
 		int autoCount = 0;
 
-		// Determine sample range for auto-width columns
-		int sampleStart = Math.Max(0, layout.ScrollOffset);
-		int sampleEnd = Math.Min(source.RowCount, layout.ScrollOffset + Math.Max(ControlDefaults.TableColumnWidthSampleRows, layout.VisibleRowCount));
+		// Determine the rows sampled for auto-width columns
+		Span<(int Start, int End)> sample = stackalloc (int, int)[3];
+		sample = sample[..SampleRanges(source.RowCount, layout, sample)];
 
 		for (int c = 0; c < colCount; c++)
 		{
@@ -94,15 +98,18 @@ internal sealed class TableColumnWidthCalculator
 				// and hashing a value that may hold a whole file.
 				int maxW = _measurementCache.GetCappedLength(source.GetHeader(c), contentWidth);
 
-				for (int r = sampleStart; r < sampleEnd; r++)
+				foreach (var (start, end) in sample)
 				{
-					if (source.GetCell(r, c) is string cell)
+					for (int r = start; r < end; r++)
 					{
-						// A prefix drawn in front of the value is part of the cell's width.
-						int cellW = _measurementCache.GetCappedLength(cell, contentWidth);
-						if (source.GetCellPrefix(r, c) is string prefix)
-							cellW += _measurementCache.GetCachedLength(prefix);
-						if (cellW > maxW) maxW = cellW;
+						if (source.GetCell(r, c) is string cell)
+						{
+							// A prefix drawn in front of the value is part of the cell's width.
+							int cellW = _measurementCache.GetCappedLength(cell, contentWidth);
+							if (source.GetCellPrefix(r, c) is string prefix)
+								cellW += _measurementCache.GetCachedLength(prefix);
+							if (cellW > maxW) maxW = cellW;
+						}
 					}
 				}
 
@@ -156,12 +163,55 @@ internal sealed class TableColumnWidthCalculator
 
 		if (useCache)
 		{
-			_cachedWidths = widths;
-			_cachedForWidth = layout.AvailableWidth;
-			_cachedScrollBucket = scrollBucket;
+			_cached = new CachedWidths(widths, layout.AvailableWidth, scrollBucket, layout.FullHeightRow);
+			// Rows that changed meanwhile were not measured. Checked after storing, so a change that
+			// comes even later drops the widths itself.
+			if (Volatile.Read(ref _invalidations) != invalidations)
+				_cached = null;
 		}
 
 		return widths;
+	}
+
+	/// <summary>
+	/// The rows to sample, as ranges that do not overlap. Never more than two times
+	/// <see cref="ControlDefaults.TableColumnWidthMaxSampleRows"/> rows, whatever the table holds.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// A table that scrolls itself samples the rows on screen. One drawn at its full height calls all its
+	/// rows visible, and sampling them all read a virtual source from end to end on every frame.
+	/// </para>
+	/// <para>
+	/// So past the limit it samples its first rows, its last rows and the ones its container has scrolled
+	/// to. The first and last are in every sample, which holds the widths still while it scrolls, and a
+	/// numbered column is as wide as its last number from the start.
+	/// </para>
+	/// </remarks>
+	/// <returns>How many of <paramref name="ranges"/> were filled.</returns>
+	private static int SampleRanges(int rowCount, in TableWidthLayout layout, Span<(int Start, int End)> ranges)
+	{
+		const int most = ControlDefaults.TableColumnWidthMaxSampleRows;
+		int first = Math.Clamp(layout.ScrollOffset, 0, rowCount);
+		int rowsLeft = rowCount - first;
+
+		if (layout.FullHeightRow is not { } onScreen || rowsLeft <= most)
+		{
+			int rows = Math.Clamp(layout.VisibleRowCount, ControlDefaults.TableColumnWidthSampleRows, most);
+			ranges[0] = (first, first + Math.Min(rows, rowsLeft));
+			return 1;
+		}
+
+		int firstEnd = first + most / 2;
+		int lastStart = rowCount - most / 2;
+		ranges[0] = (first, firstEnd);
+		ranges[1] = (lastStart, rowCount);
+
+		int start = Math.Clamp(onScreen, firstEnd, lastStart);
+		int end = start + Math.Min(most, lastStart - start);
+		if (start == end || onScreen <= first) return 2;
+		ranges[2] = (start, end);
+		return 3;
 	}
 
 	/// <summary>
@@ -208,6 +258,9 @@ internal sealed class TableColumnWidthCalculator
 		{
 			// Enough room for the fixed columns: distribute what is left across the auto ones.
 			double ratio = (double)autoTarget / autoTotal;
+			bool anyWraps = false; // a data source is measured on every paint, and none of its columns wrap
+			for (int c = 0; c < colCount && !anyWraps; c++) anyWraps = source.Wraps(c);
+			int[]? natural = anyWraps ? (int[])widths.Clone() : null;
 			int assigned = fixedTotal;
 			int lastAutoCol = -1;
 			for (int c = 0; c < colCount; c++)
@@ -220,6 +273,8 @@ internal sealed class TableColumnWidthCalculator
 			// Rounding leftovers go to the last auto column so the row fills exactly.
 			if (lastAutoCol >= 0)
 				widths[lastAutoCol] = Math.Max(Floor(lastAutoCol), widths[lastAutoCol] + (contentWidth - assigned));
+
+			if (natural != null) GiveBackFromWrapping(widths, natural, autoTarget, source, Floor);
 		}
 		else
 		{
@@ -232,6 +287,35 @@ internal sealed class TableColumnWidthCalculator
 				assigned += widths[c];
 			}
 			widths[colCount - 1] = Math.Max(Floor(colCount - 1), contentWidth - assigned);
+		}
+	}
+
+	/// <summary>
+	/// Gives the columns that do not wrap the width they lost, from the ones that do.
+	/// </summary>
+	/// <remarks>
+	/// One ratio for every column cut a three letter name to make room for a text that can go on in the
+	/// next line. A wrapping column gives only what it has above an equal share of the space, so a long
+	/// value beside it cannot squeeze it. The shortest column comes first: it is whole again soonest.
+	/// </remarks>
+	private static void GiveBackFromWrapping<TSource>(int[] widths, int[] natural, int autoTarget, TSource source, Func<int, int> floor)
+		where TSource : ITableWidthSource
+	{
+		var auto = Enumerable.Range(0, widths.Length).Where(c => !source.GetFixedWidth(c).HasValue).ToList();
+		int share = autoTarget / auto.Count;
+		int Spare(int c) => Math.Max(0, widths[c] - Math.Max(share, floor(c)));
+
+		foreach (int cut in auto.Where(c => !source.Wraps(c)).OrderBy(c => natural[c]))
+		{
+			while (widths[cut] < natural[cut])
+			{
+				int giver = auto.Where(source.Wraps).OrderByDescending(Spare).FirstOrDefault(-1);
+				if (giver < 0 || Spare(giver) == 0) return;
+
+				int given = Math.Min(natural[cut] - widths[cut], Spare(giver));
+				widths[giver] -= given;
+				widths[cut] += given;
+			}
 		}
 	}
 }
@@ -257,6 +341,9 @@ internal interface ITableWidthSource
 
 	/// <summary>The auto-width column's floor, or null for none.</summary>
 	int? GetMinWidth(int column);
+
+	/// <summary>Whether the column's text goes on in the next line when it does not fit.</summary>
+	bool Wraps(int column);
 
 	/// <summary>The column's header text.</summary>
 	string GetHeader(int column);
@@ -301,6 +388,9 @@ internal readonly struct TableColumnWidthSource : ITableWidthSource
 
 	/// <inheritdoc/>
 	public int? GetMinWidth(int column) => _columns[column].MinWidth;
+
+	/// <inheritdoc/>
+	public bool Wraps(int column) => _columns[column].Wrap;
 
 	/// <inheritdoc/>
 	public string GetHeader(int column) => _columns[column].Header;
@@ -360,6 +450,9 @@ internal readonly struct TableDataSourceWidthSource : ITableWidthSource
 	public int? GetMinWidth(int column) => _dataSource.GetColumnMinWidth(column);
 
 	/// <inheritdoc/>
+	public bool Wraps(int column) => false;
+
+	/// <inheritdoc/>
 	public string GetHeader(int column) => _dataSource.GetColumnHeader(column);
 
 	/// <inheritdoc/>
@@ -381,6 +474,10 @@ internal readonly struct TableDataSourceWidthSource : ITableWidthSource
 /// <param name="Stretch">Whether spare width is handed out to the columns.</param>
 /// <param name="ScrollOffset">First row on screen, where content sampling starts.</param>
 /// <param name="VisibleRowCount">Rows on screen, which sets how far sampling reaches.</param>
+/// <param name="FullHeightRow">
+/// For a table drawn at its full height, the row its container has scrolled to. Null for one that scrolls
+/// itself.
+/// </param>
 internal readonly record struct TableWidthLayout(
 	int AvailableWidth,
 	bool HasBorder,
@@ -388,4 +485,5 @@ internal readonly record struct TableWidthLayout(
 	int SeparatorWidth,
 	bool Stretch,
 	int ScrollOffset,
-	int VisibleRowCount);
+	int VisibleRowCount,
+	int? FullHeightRow);

@@ -18,11 +18,14 @@ By default, `ReadOnly = true` preserves backward-compatible static table renderi
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `ReadOnly` | `bool` | `true` | When true, table is static display only |
+| `AutoScroll` | `bool` | `false` | Set to `true` to keep the newest row in view as rows are added. Stops when the user scrolls or moves up, and starts again at the end |
 | `SelectedRowIndex` | `int` | `-1` | Index of selected row (-1 = none) |
 | `SelectedColumnIndex` | `int` | `-1` | Index of selected column in cell navigation mode |
 | `CellNavigationEnabled` | `bool` | `false` | Enable Tab/Arrow cell-level navigation |
 | `MultiSelectEnabled` | `bool` | `false` | Enable Ctrl+Click/Shift+Click multi-selection |
 | `CheckboxMode` | `bool` | `false` | Show [x]/[ ] checkboxes (implies MultiSelect) |
+| `ShowHeaderCheckbox` | `bool` | `false` | In checkbox mode, draw a checkbox in the header that checks or unchecks every row shown |
+| `HeaderCheckState` | `TableCheckState` | `Unchecked` | What the header checkbox says: all, some or none of the rows shown are checked (read-only) |
 | `RightClickExtendsSelection` | `bool` | `false` | Right-click extends the multi-selection from the anchor |
 | `SortingEnabled` | `bool` | `false` | Enable column sorting by clicking headers |
 | `ColumnResizeEnabled` | `bool` | `false` | Enable column resize by dragging borders |
@@ -228,6 +231,7 @@ var grid = Controls.Table()
 | **Ctrl+Click** | Toggle row selection (multi-select) |
 | **Shift+Click** | Select range (multi-select) |
 | **Click Header** | Sort by column (toggles Asc/Desc/None) |
+| **Click Header Checkbox** | Check every row shown, or uncheck them when all are checked (when `ShowHeaderCheckbox`) |
 | **Mouse Wheel** | Vertical scroll |
 | **Shift+Wheel** | Horizontal scroll |
 | **Drag Column Border** | Resize column |
@@ -323,7 +327,8 @@ for both:
 ```
 
 **Give a wrapping column a width.** An auto-width column is sized from its content, so it has
-nothing to wrap at.
+nothing to wrap at until the columns no longer fit. Then the wrapping columns give up width first, down to
+an equal share, so a short column beside them keeps its text.
 
 ### How it wraps
 
@@ -382,7 +387,8 @@ screenful per frame rather than all of them. A table with no wrapping column mea
 runs the code it always did, which is why the default is off.
 
 A wrapping table also reports its real height when measured, so it can be hosted in a
-`ScrollablePanelControl` and the panel will scroll to the end of it.
+`ScrollablePanelControl` and the panel will scroll to the end of it. That height needs every row
+wrapped once, and once more when the column widths or the cells change.
 
 > `TableColumn.NoWrap` is the inverse of `Wrap` and shares one backing field with it. Before the
 > release that added `Wrap`, `NoWrap` was read by nothing: it reported `false` while no column
@@ -426,11 +432,12 @@ public interface ITableDataSource : INotifyCollectionChanged
 When `DataSource` is set:
 - Internal `_rows`/`_columns` lists are ignored
 - Only visible rows are queried via `GetCellValue()`
-- Column widths auto-measure from visible rows
+- Column widths auto-measure from visible rows (see [Virtual Rendering](#virtual-rendering) for a table drawn at its full height)
 - Sorting delegates to `DataSource.Sort()` if `CanSort()` returns true; clearing the sort calls `DataSource.ClearSort()` so the source can restore its own order
 - Filtering is handed to the source when `CanFilter` is true — see [Letting the data source filter](#letting-the-data-source-filter)
 - Raising `CollectionChanged` triggers re-measure and re-render; `Reset` also returns the selection to the first row
-- A filter over the source follows its changes: a client-side filter is scanned again, and display rows supplied through `TryApplyFilterToDataSource` are asked for again, also after the source sorts itself
+- When the number of rows isn't known up front, report the ones there are and raise `CollectionChanged` with `Add` as more arrive, on the UI thread
+- A filter over the source follows its changes: a client-side filter reads only the rows that were added or removed when the event says which, and everything again otherwise; display rows supplied through `TryApplyFilterToDataSource` are asked for again, also after the source sorts itself
 - `AddRow()`/`ClearRows()` throw if DataSource is set
 
 ## Builder Methods
@@ -453,6 +460,7 @@ When `DataSource` is set:
 | `.WithCellNavigation()` | Enable cell-level Tab/Arrow navigation |
 | `.WithMultiSelect()` | Enable Ctrl+Click/Shift+Click multi-select |
 | `.WithCheckboxMode()` | Enable checkbox multi-select |
+| `.WithHeaderCheckbox()` | Add a "select all" checkbox to the header (implies checkbox mode) |
 | `.WithRightClickExtendsSelection()` | Right-click extends the range (implies multi-select) |
 | `.WithSorting()` | Enable click-header sorting |
 | `.WithColumnResize()` | Enable drag-to-resize columns |
@@ -546,8 +554,45 @@ var table = Controls.Table()
     .Build();
 
 // Later: get checked rows
-var checked = table.GetCheckedRows();
+var checkedRows = table.GetCheckedRows();
 ```
+
+A row's checkbox is its selection, so `GetSelectedRows()` and `GetCheckedRows()` agree while every
+row is shown. A filter leaves the checks alone: `GetSelectedRows()` then answers with the checked rows
+it shows, `GetCheckedRows()` with all of them, and clearing the filter selects the others again.
+
+### Select All in the Header
+
+`.WithHeaderCheckbox()` turns checkbox mode on and adds a checkbox to the header:
+
+```csharp
+var table = Controls.Table()
+    .AddColumn("Package")
+    .AddColumn("Version")
+    .AddRow("Serilog", "4.1.0")
+    .AddRow("Dapper", "2.1.5")
+    .Interactive()
+    .WithHeaderCheckbox()
+    .Build();
+```
+
+| Header | Means | A click |
+|--------|-------|---------|
+| `[ ]` | No row is checked | Checks them all |
+| `[-]` | Some are | Checks them all |
+| `[x]` | All are | Unchecks them all |
+
+`[-]` is only ever computed, so the user cannot choose it. `HeaderCheckState` reads the same answer
+from code, and `ToggleAllChecks()` does what the click does. Both work without the header checkbox,
+in checkbox mode.
+
+**With a filter on, it speaks for the rows shown.** Checking or unchecking all of them leaves the
+hidden rows as they were, so a user cannot change a row they do not see. `GetCheckedRows()` still
+reports a hidden row that was checked before.
+
+A click on it does not sort and does not raise `HeaderClicked`; `MultiSelectionChanged` is raised
+once for the whole change. From the keyboard, **Ctrl+A** checks every row. It works over a
+`DataSource` too, where `GetSelectedIndices()` says which rows are checked.
 
 ### Gradient Background
 
@@ -799,6 +844,8 @@ public sealed class DraftAwareTable : TableControl
 Regardless of data mode or ReadOnly state, TableControl always uses virtual rendering: only visible rows are measured and painted. This means 10,000+ row tables render instantly with no performance penalty.
 
 Column widths are computed using sample-based measurement (header + visible rows + a small buffer), cached and invalidated on significant scroll or data changes. Auto columns are shrunk proportionally to fit, subject to any `MinWidth` floor — see [Column Widths](#column-widths).
+
+A table without `VerticalAlignment.Fill` or a `Height` can be drawn at its full height, and the window or panel around it scrolls. It still paints only the rows on screen. Its column widths come from all its rows up to 1,000 of them, and past that from the first rows, the last rows and the ones on screen. For large data, `VerticalAlignment.Fill` is the better choice: the table scrolls itself and its header stays in view.
 
 ## Scrollbars
 

@@ -1,0 +1,48 @@
+name: Hidden characters
+
+# Looks for hidden characters in the lines a pull request adds, and lists the build files, scripts and
+# workflows it changes.
+#
+# It only reads the pull request as text from the API, and never builds or runs it. A first contribution waits
+# for approval, like the other checks. A reviewer can run the same check before that, from a clone:
+#
+#   gh api --paginate --slurp repos/nickprotop/ConsoleEx/pulls/NUMBER/files | python3 .github/scripts/check_pr_text.py
+#
+# The script comes from the target branch, so a pull request cannot change the script that reads it. This file
+# does come from the pull request: a change to it is for the reviewer to read.
+
+on:
+  pull_request:
+    branches: [ main, master ]
+    types: [ opened, synchronize, reopened ]
+
+concurrency:
+  group: pr-text-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  hidden-characters:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Test the check itself
+        run: python3 .github/scripts/check_pr_text.py --self-test
+
+      - name: Read the added lines
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api --paginate --slurp "repos/$REPO/pulls/$NUMBER/files" > "$RUNNER_TEMP/files.json"
+          python3 .github/scripts/check_pr_text.py < "$RUNNER_TEMP/files.json"

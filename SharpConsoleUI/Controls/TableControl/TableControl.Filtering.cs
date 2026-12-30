@@ -202,11 +202,12 @@ public partial class TableControl
 
 		RecomputeDisplayMap();
 
-		_selectedRowIndices.Clear();
+		bool selectionChanged = ReselectCheckedRows();
 
 		EndRowGestures();
 		// The display map is final, so a handler reading the selection back resolves it correctly.
 		ResetSelectionToFirstRow();
+		if (selectionChanged) RaiseMultiSelectionChanged();
 		Core.AsyncEvent.Raise(FilterApplied, FilterAppliedAsync, this, compound.RawText, Container?.GetConsoleWindowSystem?.LogService);
 		InvalidateColumnWidths();
 		Invalidate(Invalidation.Relayout);
@@ -473,6 +474,9 @@ public partial class TableControl
 		ShowUnfilteredRows();
 
 		RestoreSelection(selection);
+		// The rows the filter hid are back, and those that are checked are selected again.
+		if (ChecksAreSelection && ReselectCheckedRows())
+			RaiseMultiSelectionChanged();
 		Core.AsyncEvent.Raise(FilterCleared, FilterClearedAsync, this, EventArgs.Empty, Container?.GetConsoleWindowSystem?.LogService);
 		InvalidateColumnWidths();
 		Invalidate(Invalidation.Relayout);
@@ -653,11 +657,12 @@ public partial class TableControl
 			}
 		}
 
-		_selectedRowIndices.Clear();
+		bool selectionChanged = ReselectCheckedRows();
 		EndRowGestures();
 		// After the map and the multi-selection are settled, so a handler reads back a consistent table.
 		if (reseat)
 			ResetSelectionToFirstRow();
+		if (selectionChanged) RaiseMultiSelectionChanged();
 		FilterTextChanged?.Invoke(this, _filterBuffer);
 		InvalidateColumnWidths();
 		Invalidate(Invalidation.Relayout);
@@ -929,25 +934,16 @@ public partial class TableControl
 			return null;
 		}
 
+		// Updated from the last result across a single insert or removal, computed in full otherwise.
+		// See TableRowView's incremental upkeep for why. A data source is not called under the lock.
 		if (_dataSource != null)
-		{
-			// Step 1: The filter's matches, or every row when only sorting
-			int[] matches = filter != null
-				? ComputeFilteredIndices(filter)
-				: Enumerable.Range(0, GetUnfilteredRowCount()).ToArray();
+			return ComputeRows(sortColumn: null, GetUnfilteredRowCount());
 
-			// Step 2: If sort is active, sort them
-			if (sorted)
-				SortRowIndices(matches, query.SortColumnIndex, query.SortDirection);
-
-			return matches;
-		}
-
-		// The table's own rows: updated from the last result across a single insert or removal,
-		// computed in full otherwise. See TableRowView's incremental upkeep for why.
 		lock (_tableLock)
+			return ComputeRows(_columns.ElementAtOrDefault(query.SortColumnIndex), _rows.Count);
+
+		int[] ComputeRows(TableColumn? sortColumn, int dataRowCount)
 		{
-			var sortColumn = _columns.ElementAtOrDefault(query.SortColumnIndex);
 			var key = new DisplayRowsKey(filter, query.SortColumnIndex, query.SortDirection,
 				sortColumn?.CustomRowComparer, sortColumn?.CustomComparer, _fuzzyFilterEnabled);
 			Func<int, bool>? passes = filter != null ? dataIndex => RowMatchesFilter(dataIndex, filter) : null;
@@ -955,16 +951,16 @@ public partial class TableControl
 				? CreateRowComparison(query.SortColumnIndex, query.SortDirection)
 				: (a, b) => a.CompareTo(b);
 
-			if (!_rowView.TryUpdateComputed(key, passes, order, out int[] rows))
+			if (!_rowView.TryUpdateComputed(key, dataRowCount, changesAreRecorded: _dataSource == null, passes, order, out int[] rows))
 			{
 				rows = filter != null
 					? ComputeFilteredIndices(filter)
-					: Enumerable.Range(0, _rows.Count).ToArray();
+					: Enumerable.Range(0, dataRowCount).ToArray();
 				if (sorted)
 					Array.Sort(rows, order);
 			}
 
-			_rowView.RememberComputed(key, rows);
+			_rowView.RememberComputed(key, rows, dataRowCount);
 			return rows;
 		}
 	}

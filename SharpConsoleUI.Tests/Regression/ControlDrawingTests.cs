@@ -14,8 +14,11 @@ using SharpConsoleUI.Controls;
 using SharpConsoleUI.Controls.Terminal;
 using SharpConsoleUI.Drivers;
 using SharpConsoleUI.Events;
+using SharpConsoleUI.Helpers;
 using SharpConsoleUI.Layout;
 using SharpConsoleUI.Parsing;
+using SharpConsoleUI.Surfaces;
+using SharpConsoleUI.Themes;
 using Xunit;
 
 namespace SharpConsoleUI.Tests.Regression;
@@ -225,31 +228,110 @@ public class ControlDrawingTests : ControlAuditBase
 		Assert.Equal(focused, ButtonStyle());
 	}
 
-	private sealed class CustomMouseButton : ButtonControl
-	{
-		/// <inheritdoc/>
-		protected override bool UseNativeMouseFeedback => false;
-	}
-
-	/// <summary>Checks that a derived button can keep its own colours and still receive clicks.</summary>
-	/// <remarks>Exercise both a held press and a quick click to cover both feedback paths.</remarks>
+	/// <summary>Checks that disabling hover leaves press feedback and click delivery active.</summary>
+	/// <remarks>Toggle the option under a stationary mouse to catch missing repaints.</remarks>
 	[Fact]
-	public void CustomMouseFeedbackPreservesFaceAndClickDelivery()
+	public void ButtonHoverCanBeToggledIndependentlyOfPressFeedback()
 	{
-		var button = new CustomMouseButton { Text = "Go", Width = 12 };
+		var button = new ButtonControl { Text = "Go", Width = 12 };
 		int clicks = 0;
 		button.Click += (_, _) => clicks++;
 		Show(button);
+		Assert.True(button.HoverEnabled);
 		var original = ButtonStyle();
 		Mouse(1, 0, MouseFlags.ReportMousePosition);
+		var hovered = ButtonStyle();
+		Assert.NotEqual(original, hovered);
+		button.HoverEnabled = false;
 		Assert.Equal(original, ButtonStyle());
 		Press(1, 0);
-		Assert.Equal(original, ButtonStyle());
+		Assert.NotEqual(original, ButtonStyle());
 		Release(1, 0);
 		Assert.Equal(1, clicks);
-		Click(1, 0);
 		Assert.Equal(original, ButtonStyle());
-		Assert.Equal(2, clicks);
+		button.HoverEnabled = true;
+		Assert.Equal(hovered, ButtonStyle());
+	}
+
+	private (Color Foreground, Color Background) ButtonLabelColors()
+	{
+		Render();
+		var label = System.ComposedSurface()[5, 0];
+		return (label.Foreground, label.Background);
+	}
+
+	private static ModernGrayTheme HoverTheme(bool setText, bool setFill) => new()
+	{
+		ButtonHoverForegroundColor = setText ? Color.Black : null,
+		ButtonHoverBackgroundColor = setFill ? Color.White : null
+	};
+
+	/// <summary>Checks that the theme can override either hover colour independently.</summary>
+	/// <remarks>Leave one colour unset to exercise automatic tinting or text contrast against the new fill.</remarks>
+	/// <param name="setText">Set the theme text colour when true, otherwise check automatic contrast.</param>
+	/// <param name="setFill">Set the hover fill when true, otherwise check the normal blend.</param>
+	[Theory]
+	[InlineData(true, true)]
+	[InlineData(true, false)]
+	[InlineData(false, true)]
+	public void ButtonUsesThemeHoverColors(bool setText, bool setFill)
+	{
+		Show(new ButtonControl { Text = "Go", Width = 12 });
+		var theme = HoverTheme(setText, setFill);
+		System.ThemeStateService.SetTheme(new MutableTheme().CopyFrom(theme));
+		var normal = ButtonLabelColors();
+		Mouse(5, 0, MouseFlags.ReportMousePosition);
+		var hovered = ButtonLabelColors();
+		var fill = theme.ButtonHoverBackgroundColor ?? normal.Background.Mix(normal.Foreground, 0.22);
+		Assert.Equal(fill, hovered.Background);
+		if (setText)
+			Assert.Equal(Color.Black, hovered.Foreground);
+		else
+			Assert.True(PaletteColors.ContrastRatio(hovered.Foreground, fill) >= PaletteColors.TextContrast);
+	}
+
+	/// <summary>Checks that role colours take precedence over both theme hover overrides.</summary>
+	/// <remarks>Compare the same button before and after the theme supplies explicit hover colours.</remarks>
+	[Fact]
+	public void ButtonWithColorRoleKeepsItsOwnHoverMix()
+	{
+		Show(new ButtonControl { Text = "Go", Width = 12, ColorRole = ColorRole.Danger });
+		var normal = ButtonLabelColors();
+		Mouse(5, 0, MouseFlags.ReportMousePosition);
+		var hovered = ButtonLabelColors();
+		Assert.Equal(normal.Background.Mix(normal.Foreground, 0.22), hovered.Background);
+		var theme = new MutableTheme().CopyFrom(System.Theme);
+		theme.ButtonHoverBackgroundColor = Color.White;
+		theme.ButtonHoverForegroundColor = Color.Black;
+		System.ThemeStateService.SetTheme(theme);
+		Assert.Equal(hovered, ButtonLabelColors());
+	}
+
+	/// <summary>Checks that transparent buttons tint the visible window and restore it on leave.</summary>
+	/// <remarks>Use light and dark surfaces to catch blends against the RGB channels of transparent black.</remarks>
+	/// <param name="light">Use a light window with dark text when true, otherwise a dark window with light text.</param>
+	[Theory]
+	[InlineData(true)]
+	[InlineData(false)]
+	public void TransparentButtonTintsItsContainerOnHover(bool light)
+	{
+		var button = new ButtonControl
+		{
+			Text = "Go", Width = 12, BackgroundColor = Color.Transparent,
+			ForegroundColor = light ? Color.Black : Color.White
+		};
+		Show(button);
+		Window.FocusManager.SetFocus(null, FocusReason.Keyboard);
+		Window.BackgroundColor = light ? new Color(230, 240, 250) : new Color(25, 50, 75);
+		var normal = ButtonLabelColors();
+		Assert.Equal(Window.BackgroundColor, normal.Background);
+		Mouse(5, 0, MouseFlags.ReportMousePosition);
+		var hovered = ButtonLabelColors();
+		Assert.Equal(normal.Background.Mix(normal.Foreground, 0.22), hovered.Background);
+		Assert.True(PaletteColors.ContrastRatio(hovered.Foreground, hovered.Background) >= PaletteColors.TextContrast);
+		Mouse(20, 0, MouseFlags.ReportMousePosition);
+		Assert.Equal(normal, ButtonLabelColors());
+		Assert.Equal(Color.Transparent, button.BackgroundColor);
 	}
 
 	/// <summary>Checks that a complete click between frames still gives feedback immediately.</summary>
