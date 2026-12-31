@@ -27,11 +27,16 @@ namespace SharpConsoleUI.Controls
 
 		private readonly object _childrenLock = new();
 		private readonly List<IWindowControl> _children = new();
-		private IInteractiveControl? _focusedChild;
+
+		/// <summary>The control the keys go to. There is one focus in a portal, whoever set it.</summary>
+		private IInteractiveControl? _focusedChild => PortalFocusedControl as IInteractiveControl;
 		private IMouseAwareControl? _mouseCaptureChild;
+		private readonly HoverPath _hover = new();
+		private List<LayoutNode> _paintedChildren = new();
+		private LayoutRect _paintedBounds;
 		private Rectangle _portalBounds;
 		private Color? _backgroundColor;
-		private Color _foregroundColor = Color.White;
+		private Color? _foregroundColor;
 		private int _viewportWidth;
 		private int _viewportHeight;
 
@@ -82,10 +87,9 @@ namespace SharpConsoleUI.Controls
 				if (!_children.Remove(child))
 					return;
 
-				if (_focusedChild == child as IInteractiveControl)
-					_focusedChild = null;
 				if (ReferenceEquals(_mouseCaptureChild, child))
 					_mouseCaptureChild = null;
+				_hover.Forget(child);
 			}
 			ForgetFocusIn(child);
 
@@ -103,8 +107,8 @@ namespace SharpConsoleUI.Controls
 			List<IWindowControl> snapshot;
 			lock (_childrenLock)
 			{
-				_focusedChild = null;
 				_mouseCaptureChild = null;
+				_hover.Forget();
 				snapshot = new List<IWindowControl>(_children);
 				_children.Clear();
 			}
@@ -156,14 +160,16 @@ namespace SharpConsoleUI.Controls
 		/// <inheritdoc/>
 		public new Color BackgroundColor
 		{
-			get => ColorResolver.ResolveBackground(_backgroundColor, Container);
+			get => _backgroundColor ?? SurfaceColor ?? ColorResolver.ResolveBackground(null, Container);
 			set { _backgroundColor = value; Invalidate(Invalidation.Relayout); }
 		}
 
 		/// <inheritdoc/>
 		public new Color ForegroundColor
 		{
-			get => _foregroundColor;
+			get => _foregroundColor ?? (HasOwnSurface
+				? ColorResolver.ResolveStartMenuForeground(null, GetConsoleWindowSystem?.Theme)
+				: Container?.ForegroundColor ?? Color.White);
 			set { _foregroundColor = value; Invalidate(Invalidation.Relayout); }
 		}
 
@@ -179,6 +185,11 @@ namespace SharpConsoleUI.Controls
 		/// <inheritdoc/>
 		public new int? GetVisibleHeightForControl(IWindowControl control)
 		{
+			// The children share the popup from top to bottom, so a child has what is left below its top
+			foreach (var child in _paintedChildren)
+				if (ReferenceEquals(child.Control, control))
+					return child.AbsoluteBounds.Intersect(_paintedBounds).Height;
+
 			return _viewportHeight > 0 ? _viewportHeight : _portalBounds.Height;
 		}
 
@@ -204,7 +215,7 @@ namespace SharpConsoleUI.Controls
 		/// Processes keyboard input by delegating to the focused child or cycling focus with Tab.
 		/// Returns true if the key was handled.
 		/// </summary>
-		public bool ProcessKey(ConsoleKeyInfo key)
+		public virtual bool ProcessKey(ConsoleKeyInfo key)
 		{
 			// Delegate to focused child first
 			if (_focusedChild is IInteractiveControl interactive)
@@ -221,6 +232,24 @@ namespace SharpConsoleUI.Controls
 			}
 
 			return false;
+		}
+
+		/// <inheritdoc/>
+		protected internal override bool ProcessPortalKey(ConsoleKeyInfo key)
+		{
+			if (ProcessKey(key)) return true;
+
+			// Past the last control: the window has nothing to offer Tab when the portal takes every key
+			if (key.Key != ConsoleKey.Tab || KeyMode != PortalKeyMode.All || GetFocusableChildren().Count == 0) return false;
+			SetFocusOnChild((key.Modifiers & ConsoleModifiers.Shift) != 0);
+			return true;
+		}
+
+		/// <inheritdoc/>
+		internal override void MoveTo(Rectangle bounds)
+		{
+			base.MoveTo(bounds);
+			PortalBounds = bounds;
 		}
 
 		/// <summary>
@@ -279,8 +308,6 @@ namespace SharpConsoleUI.Controls
 			if (_focusedChild != null && _focusedChild != child && _focusedChild is IFocusableControl oldFc)
 				oldFc.Container?.Invalidate(Invalidation.Relayout);
 
-			_focusedChild = child;
-
 			if (child is IFocusableControl fc)
 				PortalFocusedControl = fc;
 		}
@@ -309,6 +336,12 @@ namespace SharpConsoleUI.Controls
 		public override bool ProcessMouseEvent(MouseEventArgs args)
 		{
 			if (args.Handled) return false;
+
+			if (args.HasFlag(Drivers.MouseFlags.MouseLeave))
+			{
+				_hover.Leave(args);
+				return false;
+			}
 
 			// Forward mouse wheel — use hit-testing to find the child under the cursor,
 			// falling back to _focusedChild. This allows scrolling without requiring
@@ -352,6 +385,14 @@ namespace SharpConsoleUI.Controls
 				}
 			}
 
+			// Movement with nothing captured belongs to the control under the mouse.
+			if (_mouseCaptureChild == null && !isWheel
+				&& args.HasAnyFlag(Drivers.MouseFlags.ReportMousePosition, Drivers.MouseFlags.MouseEnter)
+				&& !args.HasAnyFlag(Drivers.MouseFlags.Button1Pressed, Drivers.MouseFlags.Button1Dragged))
+			{
+				return ForwardMovement(args);
+			}
+
 			// The release goes to the child that took the press, wherever the pointer is by now, and ends the
 			// capture whatever that child makes of it.
 			if (args.HasFlag(Drivers.MouseFlags.Button1Released) && _mouseCaptureChild is { } releasedChild)
@@ -374,6 +415,7 @@ namespace SharpConsoleUI.Controls
 				Drivers.MouseFlags.Button3Clicked, Drivers.MouseFlags.Button3Pressed, Drivers.MouseFlags.Button3Released))
 			{
 				var hitResult = HitTestChild(args.Position);
+				_hover.MoveTo(PathAt(args.Position), args);
 				if (hitResult.Child != null)
 				{
 					// Focus clicked child if focusable
@@ -381,10 +423,7 @@ namespace SharpConsoleUI.Controls
 						hitResult.Child is IInteractiveControl interactive)
 					{
 						if (_focusedChild != interactive)
-						{
 							PortalFocusedControl = focusable;
-							_focusedChild = interactive;
-						}
 					}
 
 					// Track mouse capture for drag forwarding
@@ -409,12 +448,40 @@ namespace SharpConsoleUI.Controls
 				{
 					// Clicked on empty space - unfocus children
 					PortalFocusedControl = null;
-					_focusedChild = null;
 					Invalidate(Invalidation.Relayout);
 					return true;
 				}
 			}
 
+			return false;
+		}
+
+		/// <summary>What is painted at a position, from the innermost control out to the child of this portal.</summary>
+		private List<HoverPath.Step> PathAt(Point position)
+		{
+			var path = new List<HoverPath.Step>();
+			foreach (var child in _paintedChildren)
+			{
+				var node = child.HitTest(position.X + _paintedBounds.X, position.Y + _paintedBounds.Y, _paintedBounds);
+				for (; node != null; node = node.Parent)
+				{
+					if (node.Control is { } control)
+						path.Add(new HoverPath.Step(control, new Point(
+							node.AbsoluteBounds.X - _paintedBounds.X, node.AbsoluteBounds.Y - _paintedBounds.Y)));
+				}
+				if (path.Count > 0) break;
+			}
+			return path;
+		}
+
+		/// <summary>Sends movement the way the window does: to the innermost control, then outwards until one uses it.</summary>
+		private bool ForwardMovement(MouseEventArgs args)
+		{
+			var path = PathAt(args.Position);
+			_hover.MoveTo(path, args);
+			if (args.HasFlag(Drivers.MouseFlags.MouseEnter)) return false; // they have just been told
+			foreach (var step in path)
+				if (HoverPath.Send(step, args)) return true;
 			return false;
 		}
 
@@ -474,6 +541,9 @@ namespace SharpConsoleUI.Controls
 
 		private int MeasureChildHeight(IWindowControl child)
 		{
+			foreach (var painted in _paintedChildren)
+				if (ReferenceEquals(painted.Control, child)) return painted.AbsoluteBounds.Height;
+
 			int availableWidth = _viewportWidth > 0 ? _viewportWidth : _portalBounds.Width;
 			int availableHeight = _viewportHeight > 0 ? _viewportHeight : _portalBounds.Height;
 			var childNode = LayoutNodeFactory.CreateSubtree(child);
@@ -492,7 +562,7 @@ namespace SharpConsoleUI.Controls
 			LayoutRect clipRect, Color defaultFg, Color defaultBg)
 		{
 			var bgColor = BackgroundColor;
-			var fgColor = _foregroundColor;
+			var fgColor = ForegroundColor;
 
 			_viewportWidth = bounds.Width;
 			_viewportHeight = bounds.Height;
@@ -510,20 +580,38 @@ namespace SharpConsoleUI.Controls
 				childrenSnapshot = new List<IWindowControl>(_children);
 			}
 
-			int currentY = 0;
+			// Known from here on, for a child that asks while it is painted how much of it can be seen
+			var painted = new List<LayoutNode>();
+			_paintedChildren = painted;
+			_paintedBounds = bounds;
+
+			// A child that fills gets the rows the others leave
+			var nodes = new List<(IWindowControl Child, LayoutNode Node)>();
+			int taken = 0, fillCount = 0;
 			foreach (var child in childrenSnapshot)
 			{
 				if (!child.Visible) continue;
 
-				var childNode = LayoutNodeFactory.CreateSubtree(child);
-				childNode.IsVisible = true;
+				var node = LayoutNodeFactory.CreateSubtree(child);
+				node.IsVisible = true;
+				nodes.Add((child, node));
+				if (child.VerticalAlignment == Layout.VerticalAlignment.Fill)
+					fillCount++;
+				else
+					taken += node.Measure(new LayoutConstraints(1, _viewportWidth, 1, int.MaxValue)).Height;
+			}
+			var fill = new FillShare(_viewportHeight - taken, fillCount);
 
-				// Measure child
-				int maxChildHeight = (child.VerticalAlignment == Layout.VerticalAlignment.Fill)
-					? _viewportHeight : int.MaxValue;
-				var constraints = new LayoutConstraints(1, _viewportWidth, 1, maxChildHeight);
-				childNode.Measure(constraints);
+			int currentY = 0;
+			foreach (var (child, childNode) in nodes)
+			{
 				int childHeight = childNode.DesiredSize.Height;
+				if (child.VerticalAlignment == Layout.VerticalAlignment.Fill)
+				{
+					// All of its rows, also when it has less to show: what comes below stays where it is
+					childHeight = Math.Max(1, fill.Next());
+					childNode.Measure(new LayoutConstraints(1, _viewportWidth, 1, childHeight));
+				}
 
 				// Only render if in viewport
 				if (currentY + childHeight > 0 && currentY < _viewportHeight)
@@ -535,6 +623,7 @@ namespace SharpConsoleUI.Controls
 						childHeight);
 
 					childNode.Arrange(childBounds);
+					painted.Add(childNode);
 
 					// Register child bounds for cursor position lookups
 					renderer?.UpdateChildBounds(child, childBounds);

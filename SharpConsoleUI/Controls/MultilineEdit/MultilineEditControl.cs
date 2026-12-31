@@ -41,7 +41,7 @@ namespace SharpConsoleUI.Controls
 	/// A multiline text editing control with support for text selection, scrolling, and word wrap.
 	/// Provides full cursor navigation, cut/copy/paste-like operations, and configurable scrollbars.
 	/// </summary>
-	public partial class MultilineEditControl : BaseControl, IInteractiveControl, IFocusableControl, IMouseAwareControl, ILogicalCursorProvider, ICursorShapeProvider, ISelectableControl, IPasteTarget, IDragAutoScrollTarget, IColorRoleableControl
+	public partial class MultilineEditControl : BaseControl, IFocusRows, IInteractiveControl, IFocusableControl, IMouseAwareControl, ILogicalCursorProvider, ICursorShapeProvider, ISelectableControl, IPasteTarget, IDragAutoScrollTarget, IColorRoleableControl
 	{
 
 		#region ColorRole
@@ -54,14 +54,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -503,7 +503,7 @@ namespace SharpConsoleUI.Controls
 		public bool IsEnabled
 		{
 			get => _isEnabled;
-			set => SetProperty(ref _isEnabled, value);
+			set => SetAppearance(ref _isEnabled, value);
 		}
 
 
@@ -782,11 +782,12 @@ namespace SharpConsoleUI.Controls
 
 		/// <summary>
 		/// Gets or sets the background color used to highlight the current line.
-		/// Defaults to a slightly lighter shade of the editor background.
+		/// Defaults to a lighter shade of the editor background, or a slightly darker one when that is nearly white.
 		/// </summary>
 		public Color CurrentLineHighlightColor
 		{
-			get => _currentLineHighlightColorValue ?? Color.Grey11;
+			get => _currentLineHighlightColorValue ?? CurrentLineOn(Color.Blend(
+				_focusedBackgroundColorValue ?? ColorResolver.ResolveMultilineEditFocusedBackground(null, Container), WindowBackground));
 			set
 			{
 				_currentLineHighlightColorValue = value;
@@ -794,6 +795,20 @@ namespace SharpConsoleUI.Controls
 				Invalidate(Invalidation.Repaint);
 			}
 		}
+
+		/// <summary>A line of light on the background of the editor, or a soft shade where it is nearly white already.</summary>
+		private static Color CurrentLineOn(Color background)
+		{
+			if (background.IsDark()) return background.Tint(ControlDefaults.CurrentLineTintOnDark);
+
+			var lighter = background.Tint(ControlDefaults.CurrentLineTintOnLight);
+			return PaletteColors.ContrastRatio(lighter, background) >= ControlDefaults.CurrentLineVisibleContrast
+				? lighter
+				: background.Shade(ControlDefaults.CurrentLineShadeOnWhite);
+		}
+
+		/// <summary>What shows through an editor whose background is not solid.</summary>
+		private Color WindowBackground => Color.Blend(this.GetParentWindow()?.BackgroundColor ?? Color.Black, Color.Black);
 
 		/// <summary>
 		/// Gets or sets whether whitespace characters are rendered with visible markers.

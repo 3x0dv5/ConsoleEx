@@ -50,14 +50,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -86,6 +86,8 @@ namespace SharpConsoleUI.Controls
 		private Color? _focusedForegroundColor;
 		private Color? _disabledBackgroundColor;
 		private Color? _disabledForegroundColor;
+		private Color? _hoverBackgroundColor;
+		private Color? _hoverForegroundColor;
 		private Color? _borderColor;
 		private Color? _borderBackgroundColor;
 
@@ -156,7 +158,7 @@ namespace SharpConsoleUI.Controls
 					if (_keyboardPressed)
 						this.GetParentWindow()?.FocusManager.CancelKeyPress();
 				}
-				SetProperty(ref _enabled, value);
+				SetAppearance(ref _enabled, value);
 			}
 		}
 
@@ -175,7 +177,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BackgroundColor
 		{
 			get => _backgroundColor;
-			set => SetProperty(ref _backgroundColor, value);
+			set => SetAppearance(ref _backgroundColor, value);
 		}
 
 		/// <summary>
@@ -188,7 +190,7 @@ namespace SharpConsoleUI.Controls
 		public Color ForegroundColor
 		{
 			get => ResolveFaceColors(CurrentRoleState).Foreground;
-			set => SetProperty(ref _foregroundColor, (Color?)value);
+			set => SetAppearance(ref _foregroundColor, (Color?)value);
 		}
 
 		/// <summary>
@@ -197,7 +199,7 @@ namespace SharpConsoleUI.Controls
 		public Color? FocusedBackgroundColor
 		{
 			get => _focusedBackgroundColor;
-			set => SetProperty(ref _focusedBackgroundColor, value);
+			set => SetAppearance(ref _focusedBackgroundColor, value);
 		}
 
 		/// <summary>
@@ -211,7 +213,7 @@ namespace SharpConsoleUI.Controls
 		public Color FocusedForegroundColor
 		{
 			get => ResolveForeground(ColorRoleState.Focused);
-			set => SetProperty(ref _focusedForegroundColor, (Color?)value);
+			set => SetAppearance(ref _focusedForegroundColor, (Color?)value);
 		}
 
 		/// <summary>
@@ -220,7 +222,7 @@ namespace SharpConsoleUI.Controls
 		public Color? DisabledBackgroundColor
 		{
 			get => _disabledBackgroundColor;
-			set => SetProperty(ref _disabledBackgroundColor, value);
+			set => SetAppearance(ref _disabledBackgroundColor, value);
 		}
 
 		/// <summary>
@@ -234,7 +236,27 @@ namespace SharpConsoleUI.Controls
 		public Color DisabledForegroundColor
 		{
 			get => ResolveForeground(ColorRoleState.Disabled);
-			set => SetProperty(ref _disabledForegroundColor, (Color?)value);
+			set => SetAppearance(ref _disabledForegroundColor, (Color?)value);
+		}
+
+		/// <summary>
+		/// Gets or sets the background color while the mouse is over the button. Null, the default, uses the
+		/// theme's hover color, or the button's own background moved toward its text color.
+		/// </summary>
+		public Color? HoverBackgroundColor
+		{
+			get => _hoverBackgroundColor;
+			set => SetAppearance(ref _hoverBackgroundColor, value);
+		}
+
+		/// <summary>
+		/// Gets or sets the foreground color while the mouse is over the button. Null, the default, uses the
+		/// theme's hover color, or the button's own, adjusted to be readable on the hover background.
+		/// </summary>
+		public Color? HoverForegroundColor
+		{
+			get => _hoverForegroundColor;
+			set => SetAppearance(ref _hoverForegroundColor, value);
 		}
 
 		public ButtonBorderStyle ButtonBorder
@@ -246,7 +268,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BorderColor
 		{
 			get => _borderColor;
-			set => SetProperty(ref _borderColor, value);
+			set => SetAppearance(ref _borderColor, value);
 		}
 
 		/// <summary>
@@ -256,7 +278,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BorderBackgroundColor
 		{
 			get => _borderBackgroundColor;
-			set => SetProperty(ref _borderBackgroundColor, value);
+			set => SetAppearance(ref _borderBackgroundColor, value);
 		}
 
 		/// <inheritdoc/>
@@ -498,8 +520,10 @@ namespace SharpConsoleUI.Controls
 		private (Color Foreground, Color Background) HoverColors(Color foreground, Color background)
 		{
 			var theme = HoverTheme;
-			var tint = ResolveHoverBackground(theme?.ButtonHoverBackgroundColor, foreground, background);
-			var text = theme?.ButtonHoverForegroundColor
+			var tint = ResolveHoverBackground(_hoverBackgroundColor ?? theme?.ButtonHoverBackgroundColor, foreground, background);
+			// The theme's text color is meant for the theme's background, not for the button's own.
+			var themeText = _hoverBackgroundColor == null ? theme?.ButtonHoverForegroundColor : null;
+			var text = _hoverForegroundColor ?? themeText
 				?? PaletteColors.EnsureContrastRatio(foreground, tint, PaletteColors.TextContrast);
 			return (text, tint);
 		}

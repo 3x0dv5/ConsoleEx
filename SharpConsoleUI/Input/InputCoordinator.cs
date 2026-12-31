@@ -93,6 +93,12 @@ namespace SharpConsoleUI.Input
 			return false;
 		}
 
+		private bool PasteFromClipboard()
+		{
+			DeliverPaste(Helpers.ClipboardHelper.GetTextWithTimeout() ?? string.Empty);
+			return true;
+		}
+
 		/// <summary>Gives a paste block to whatever has the keyboard.</summary>
 		private void DeliverPaste(string text)
 		{
@@ -107,6 +113,8 @@ namespace SharpConsoleUI.Input
 			// in the window behind, where the user is not looking.
 			var target = portal.Content as Controls.IPasteTarget
 				?? (portal.Content as Controls.PortalContentBase)?.PortalFocusedControl as Controls.IPasteTarget;
+			if (target == null && portal.Content is Controls.PortalContentBase { KeyMode: Controls.PortalKeyMode.First })
+				_context.ActiveWindow?.EventDispatcher?.ProcessPaste(text);
 			target?.Paste(text);
 		}
 
@@ -203,22 +211,37 @@ namespace SharpConsoleUI.Input
 			// anything happened, which reads as the app ignoring the keyboard. So look past
 			// non-capturing portals for the top one that actually wants keys; when there is none,
 			// fall through to the normal path exactly as if no portal were open.
+			bool shortcutWasAsked = false;
 			var topPortal = _context.DesktopPortalService.TopCapturingPortal;
 			if (topPortal != null)
 			{
 				_context.ActiveWindow?.FocusManager.CancelKeyPress();
-				bool handled = false;
+				bool handled = false, passOn = false;
 				if (topPortal.Content is Controls.IInteractiveControl interactive)
 				{
 					handled = interactive.ProcessKey(keyInfo);
 				}
-				if (!handled)
+				else if (topPortal.Content is Controls.PortalContentBase { KeyMode: not Controls.PortalKeyMode.None } content)
+				{
+					// As in a window: a global shortcut comes first, so the one that opened a portal can close it
+					// although a prompt inside has a use for the key too
+					shortcutWasAsked = true;
+					handled = _context.TryHandleGlobalShortcut(keyInfo)
+						|| (keyInfo.Key == ConsoleKey.V && keyInfo.Modifiers == ConsoleModifiers.Control
+							&& content.PortalFocusedControl is Controls.IPasteTarget
+						? PasteFromClipboard()
+						: content.ProcessPortalKey(keyInfo));
+
+					// What it does not use is the window's, for a portal that only wants to be asked first
+					passOn = !handled && content.KeyMode == Controls.PortalKeyMode.First && keyInfo.Key != ConsoleKey.Escape;
+				}
+				if (!handled && !passOn && !shortcutWasAsked)
 				{
 					handled = _context.TryHandleGlobalShortcut(keyInfo);
 				}
 				// The configured exit key (default Ctrl+Q) is a quit-from-anywhere shortcut — it
 				// must work with a portal open too, not be swallowed by the portal capture.
-				if (!handled && _context.Options.ExitKey.HasValue
+				if (!handled && !passOn && _context.Options.ExitKey.HasValue
 					&& (keyInfo.Modifiers & ConsoleModifiers.Control) != 0
 					&& keyInfo.Key == _context.Options.ExitKey.Value)
 				{
@@ -229,7 +252,7 @@ namespace SharpConsoleUI.Input
 				{
 					_context.DesktopPortalService.RemovePortal(topPortal);
 				}
-				return; // A capturing portal consumes the frame
+				if (!passOn) return; // A capturing portal consumes the frame
 			}
 
 			// Check for Start menu shortcut first
@@ -238,8 +261,8 @@ namespace SharpConsoleUI.Input
 				return;
 			}
 
-			// Check for application-registered global shortcuts
-			if (_context.TryHandleGlobalShortcut(keyInfo))
+			// Check for application-registered global shortcuts, unless a portal's turn already did
+			if (!shortcutWasAsked && _context.TryHandleGlobalShortcut(keyInfo))
 			{
 				return;
 			}
@@ -259,19 +282,20 @@ namespace SharpConsoleUI.Input
 				_context.RequestExit(0);
 			}
 			// Route to active window
-			else if (_context.ActiveWindow != null)
+			else if (_context.ActiveWindow is { } window)
 			{
-				bool handled = _context.ActiveWindow.EventDispatcher?.ProcessInput(keyInfo, reportsRelease) ?? false;
+				bool handled = window.EventDispatcher?.ProcessInput(keyInfo, reportsRelease) ?? false;
+				var active = _context.ActiveWindow; // the key may have closed the window, or activated another
 
 				if (!handled)
 				{
 					// Try window resize (Shift+arrows)
-					if ((keyInfo.Modifiers & ConsoleModifiers.Shift) != 0 && _context.ActiveWindow.IsResizable)
+					if ((keyInfo.Modifiers & ConsoleModifiers.Shift) != 0 && active?.IsResizable == true)
 					{
 						handled = HandleResizeInput(keyInfo);
 					}
 					// Try window move (Ctrl+arrows)
-					else if ((keyInfo.Modifiers & ConsoleModifiers.Control) != 0 && _context.ActiveWindow.IsMovable)
+					else if ((keyInfo.Modifiers & ConsoleModifiers.Control) != 0 && active?.IsMovable == true)
 					{
 						handled = HandleMoveInput(keyInfo);
 					}
@@ -546,6 +570,9 @@ namespace SharpConsoleUI.Input
 			}
 		}
 
+		/// <summary>Whether the button that is down was pressed on a panel, which then has it until the release.</summary>
+		private bool _panelTookPress;
+
 		private void HandleMouseEventCore(MouseReport report)
 		{
 			var point = report.Position;
@@ -558,6 +585,7 @@ namespace SharpConsoleUI.Input
 			// Idempotent for a caller that already supplied a gesture (the
 			// diagnostics socket does, and so do tests): Recognize only adds flags
 			// that are not already present.
+			bool wasHeld = _gestures.HeldButton == MouseFlags.Button1Pressed;
 			var flags = _gestures.Recognize(MouseGestureRecognizer.SeparateModifiers(report.Flags), point, report.At);
 
 			// Taped here rather than on the way in: Recognize is stateful, so a
@@ -576,15 +604,24 @@ namespace SharpConsoleUI.Input
 				flags = preview.Flags;
 			}
 
+			// A held button repeats its press, and says it again with every movement. Neither is a new press
+			// for a panel, and neither goes on to the windows when the first one was the panel's.
+			if (flags.Contains(MouseFlags.Button1Released)) _panelTookPress = false;
+			bool repeatsPress = wasHeld && flags.Contains(MouseFlags.Button1Pressed);
+			if (repeatsPress && _panelTookPress) return;
+
 			// Check panel clicks first (both Pressed and Clicked)
-			if (flags.Contains(MouseFlags.Button1Pressed) || flags.Contains(MouseFlags.Button1Clicked))
+			if (!repeatsPress && (flags.Contains(MouseFlags.Button1Pressed) || flags.Contains(MouseFlags.Button1Clicked)))
 			{
 				// Route to top panel
 				if (_context.TopPanel != null && _context.TopPanel.Visible && point.Y == 0)
 				{
 					var args = new Events.MouseEventArgs(flags, point, point, point);
 					if (_context.TopPanel.ProcessMouseEvent(args))
+					{
+						_panelTookPress = flags.Contains(MouseFlags.Button1Pressed);
 						return;
+					}
 				}
 
 				// Route to bottom panel
@@ -593,7 +630,10 @@ namespace SharpConsoleUI.Input
 				{
 					var args = new Events.MouseEventArgs(flags, point, point, point);
 					if (_context.BottomPanel.ProcessMouseEvent(args))
+					{
+						_panelTookPress = flags.Contains(MouseFlags.Button1Pressed);
 						return;
+					}
 				}
 
 				// Panel click handling is done above via TopPanel/BottomPanel routing
@@ -603,6 +643,19 @@ namespace SharpConsoleUI.Input
 			// portal under the pointer. Taken by the portal, it would leave the capture held for good.
 			if (flags.Contains(MouseFlags.Button1Released) && RouteToMouseCapture(flags, point))
 				return;
+
+			// The rest of a click whose press closed a portal. Whatever is under it would act on it: the button
+			// that opened the portal, by opening it again.
+			if (_dismissedByPress)
+			{
+				if (flags.Contains(MouseFlags.Button1Released) || flags.Contains(MouseFlags.Button1Clicked))
+				{
+					_dismissedByPress = false;
+					return;
+				}
+				if (flags.Contains(MouseFlags.Button1Pressed) && point == _dismissedAt) return; // still held
+				_dismissedByPress = false;
+			}
 
 			// Desktop portal mouse handling — portals intercept clicks before windows
 			if (_context.DesktopPortalService.HasPortals)
@@ -626,6 +679,13 @@ namespace SharpConsoleUI.Input
 						// A toast above a dropdown must not stop the dropdown from closing.
 						var topPortal = _context.DesktopPortalService.TopCapturingPortal
 							?? _context.DesktopPortalService.TopPortal;
+						if (topPortal is { DismissOnClickOutside: false, Content: Controls.PortalContentBase { KeyMode: Controls.PortalKeyMode.All } })
+						{
+							// Stays open, and the click is still not for what is behind it
+							_dismissedByPress = flags.Contains(MouseFlags.Button1Pressed);
+							_dismissedAt = point;
+							return;
+						}
 						if (topPortal != null && topPortal.DismissOnClickOutside
 							&& (DateTime.Now - topPortal.CreatedAt).TotalMilliseconds > Configuration.SystemDefaults.PortalDismissDebounceMs)
 						{
@@ -634,7 +694,11 @@ namespace SharpConsoleUI.Input
 							// the control that owns the portal still has to see it open.
 							_context.EnqueueOnUIThread(() => _context.DesktopPortalService.DismissForOutsideClick(), "inputCoordinator.action");
 							if (shouldConsume)
+							{
+								_dismissedByPress = flags.Contains(MouseFlags.Button1Pressed);
+								_dismissedAt = point;
 								return;
+							}
 						}
 					}
 				}
@@ -646,6 +710,10 @@ namespace SharpConsoleUI.Input
 					if (RoutePortalMovement(flags, point))
 						return;
 				}
+			}
+			else
+			{
+				_hoveredPortal = null;
 			}
 
 			// Handle mouse button release first (end drag/resize) - highest priority
@@ -855,14 +923,41 @@ namespace SharpConsoleUI.Input
 			return target.ProcessMouseEvent(new Events.MouseEventArgs(flags, local, point, local));
 		}
 
+		private bool _dismissedByPress;
+		private Point _dismissedAt;
+		private DesktopPortal? _hoveredPortal;
+
 		private bool RoutePortalMovement(List<MouseFlags> flags, Point point)
 		{
 			var service = _context.DesktopPortalService;
 			var portal = service.HitTest(point);
+			UpdateHoveredPortal(portal, point);
 			if (portal?.Content is Controls.IMouseAwareControl target)
-				return RoutePortalMouse(portal, target, flags, point) || service.TopCapturingPortal != null;
+			{
+				// Plain movement stops here even for a toast: what lies under it is covered, and must not light up.
+				bool onlyMoves = flags.TrueForAll(flag => flag == MouseFlags.ReportMousePosition) && !IsDragging && !IsResizing;
+				return RoutePortalMouse(portal, target, flags, point) || onlyMoves || service.TopCapturingPortal != null;
+			}
 
 			return ClearCapturingPortalPointer();
+		}
+
+		/// <summary>Ends hover in what the mouse left: the portal before, or the window under the new one.</summary>
+		private void UpdateHoveredPortal(DesktopPortal? portal, Point point)
+		{
+			if (ReferenceEquals(portal, _hoveredPortal)) return;
+			var previous = _hoveredPortal;
+			_hoveredPortal = portal;
+
+			if (previous?.Content is Controls.IMouseAwareControl left && _context.DesktopPortalService.Portals.Contains(previous))
+			{
+				var local = new Point(point.X - previous.Bounds.X, point.Y - previous.Bounds.Y);
+				left.ProcessMouseEvent(new Events.MouseEventArgs([MouseFlags.MouseLeave], local, point, local));
+			}
+
+			if (portal != null && _context.ActiveWindow is { } window)
+				window.EventDispatcher?.ClearHover(
+					GeometryHelpers.TranslateToRelative(window, point, _context.DesktopUpperLeft.Y), point);
 		}
 
 		private bool ClearCapturingPortalPointer()
@@ -1033,6 +1128,9 @@ namespace SharpConsoleUI.Input
 			return relativePoint.X >= start && relativePoint.X < end;
 		}
 
+		/// <summary>Whether the close button is drawn. Without it the others move to its place.</summary>
+		private static bool HasCloseButton(Window window) => window.IsClosable && window.ShowCloseButton;
+
 		/// <summary>
 		/// Checks if a point is on the window close button.
 		/// </summary>
@@ -1041,7 +1139,7 @@ namespace SharpConsoleUI.Input
 			if (window.BorderStyle == BorderStyle.None || !window.HasInteractiveFrame)
 				return false;
 
-			if (!window.IsClosable)
+			if (!HasCloseButton(window))
 				return false;
 
 			var relativePoint = GeometryHelpers.TranslateToRelative(window, point, _context.DesktopUpperLeft.Y);
@@ -1072,7 +1170,7 @@ namespace SharpConsoleUI.Input
 				return false;
 
 			int offset = 0;
-			if (window.IsClosable) offset += 3;
+			if (HasCloseButton(window)) offset += 3;
 
 			int maximizeButtonStart = window.Width - 4 - offset;
 			int maximizeButtonEnd = window.Width - 2 - offset;
@@ -1097,7 +1195,7 @@ namespace SharpConsoleUI.Input
 				return false;
 
 			int offset = 0;
-			if (window.IsClosable) offset += 3;
+			if (HasCloseButton(window)) offset += 3;
 			if (window.IsMaximizable) offset += 3;
 
 			int minimizeButtonStart = window.Width - 4 - offset;

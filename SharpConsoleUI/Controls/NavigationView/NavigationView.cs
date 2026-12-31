@@ -37,14 +37,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -79,7 +79,9 @@ namespace SharpConsoleUI.Controls
 		private IReadOnlyList<NavigationItem>? _cachedReadOnlyItems;
 
 		private int _selectedIndex = -1;
-		private int _previousSelectedIndex = -1;
+		private NavigationItem? _litItem; // whose row shows the selection
+		private NavigationItem? _pageItem; // whose page and title are showing
+		private bool _panelHoldsPage; // the content panel was filled for an entry, not by the application
 
 		// Configuration
 		private int _navPaneWidth = ControlDefaults.DefaultNavigationViewPaneWidth;
@@ -94,9 +96,9 @@ namespace SharpConsoleUI.Controls
 		private Color? _selectedItemForeground;
 		private Color? _itemForeground;
 
-		// The resolved item foreground last baked into the cached item markup; when the live resolved
-		// value differs (first attach, or a theme switch), the render pass re-formats the items.
-		private Color? _lastFormattedItemForeground;
+		// What was last baked into the cached item markup: the resolved colors, and the room for an icon. When
+		// the live values differ (first attach, a theme switch, a role), the render pass re-formats the items.
+		private (Color Item, Color SelectedBackground, Color SelectedForeground, int CompactWidth)? _lastFormatted;
 		private char _selectionIndicator = '▸';
 		private BorderStyle _contentBorderStyle = BorderStyle.Rounded;
 		private Color? _contentBorderColor;
@@ -337,10 +339,7 @@ namespace SharpConsoleUI.Controls
 			set
 			{
 				_paneHeaderText = value;
-				if (value != null)
-					_paneHeader.SetContent(new List<string> { value, "" });
-				else
-					_paneHeader.SetContent(new List<string>());
+				UpdatePaneHeaderForMode(_currentDisplayMode);
 				OnPropertyChanged();
 				Invalidate(Invalidation.Relayout);
 			}
@@ -359,7 +358,7 @@ namespace SharpConsoleUI.Controls
 					ControlDefaults.NavigationViewSelectedBgR,
 					ControlDefaults.NavigationViewSelectedBgG,
 					ControlDefaults.NavigationViewSelectedBgB);
-			set { if (SetProperty(ref _selectedItemBackground, value)) RefreshAllItemMarkup(); }
+			set { if (SetAppearance(ref _selectedItemBackground, value)) RefreshAllItemMarkup(); }
 		}
 
 		/// <summary>
@@ -373,7 +372,7 @@ namespace SharpConsoleUI.Controls
 				?? ColorResolver.ColorRoleTextOnBackground(ColorRole, Container, Outline, ColorRoleState.Normal, mode: ColorRoleMode)
 				?? Container?.GetConsoleWindowSystem?.Theme?.MenuDropdownHighlightForegroundColor
 				?? PaletteColors.ReadableOn(SelectedItemBackground);
-			set { if (SetProperty(ref _selectedItemForeground, value)) RefreshAllItemMarkup(); }
+			set { if (SetAppearance(ref _selectedItemForeground, value)) RefreshAllItemMarkup(); }
 		}
 
 		/// <summary>
@@ -385,7 +384,7 @@ namespace SharpConsoleUI.Controls
 			get => _itemForeground
 				?? Container?.GetConsoleWindowSystem?.Theme?.MenuDropdownForegroundColor
 				?? ForegroundColor;
-			set { if (SetProperty(ref _itemForeground, value)) RefreshAllItemMarkup(); }
+			set { if (SetAppearance(ref _itemForeground, value)) RefreshAllItemMarkup(); }
 		}
 
 		/// <summary>
@@ -412,7 +411,7 @@ namespace SharpConsoleUI.Controls
 		public Color? ContentBorderColor
 		{
 			get => _contentBorderColor;
-			set { if (SetProperty(ref _contentBorderColor, value)) SyncInternalControls(); }
+			set { if (SetAppearance(ref _contentBorderColor, value)) SyncInternalControls(); }
 		}
 
 		/// <summary>
@@ -421,7 +420,7 @@ namespace SharpConsoleUI.Controls
 		public Color? ContentBackgroundColor
 		{
 			get => _contentBackgroundColor;
-			set { if (SetProperty(ref _contentBackgroundColor, value)) SyncInternalControls(); }
+			set { if (SetAppearance(ref _contentBackgroundColor, value)) SyncInternalControls(); }
 		}
 
 		/// <summary>
@@ -431,6 +430,25 @@ namespace SharpConsoleUI.Controls
 		{
 			get => _contentPadding;
 			set { _contentPadding = value; SyncInternalControls(); OnPropertyChanged(); Invalidate(Invalidation.Relayout); }
+		}
+
+		/// <summary>
+		/// Gets or sets the space around the whole content side: the header, the toolbar and the content.
+		/// </summary>
+		/// <remarks>
+		/// Zero by default, which leaves the header right beside the navigation pane.
+		/// <see cref="ContentPadding"/> is the space inside the content panel.
+		/// </remarks>
+		public Margin ContentMargin
+		{
+			get => _contentColumn.Margin;
+			set
+			{
+				if (_contentColumn.Margin.Equals(value)) return;
+				_contentColumn.Margin = value;
+				OnPropertyChanged();
+				Invalidate(Invalidation.Relayout);
+			}
 		}
 
 		/// <summary>
@@ -445,6 +463,7 @@ namespace SharpConsoleUI.Controls
 				_showContentHeader = value;
 				_contentHeaderGrid.Visible = value;
 				_contentSubtitle.Visible = value;
+				UpdateContentHeaderForMode(); // it was not kept up to date while it was hidden
 				OnPropertyChanged();
 				Invalidate(Invalidation.Relayout);
 			}

@@ -37,14 +37,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -58,6 +58,7 @@ namespace SharpConsoleUI.Controls
 
 		private Color? _backgroundColorValue;
 		private IInteractiveControl? _focusedItem;
+		private readonly HoverPath _hover = new();
 		private Color? _foregroundColorValue;
 		private int? _height = null;
 		private bool _isEnabled = true;
@@ -118,7 +119,7 @@ namespace SharpConsoleUI.Controls
 				?? Container?.GetConsoleWindowSystem?.Theme?.ToolbarBackgroundColor
 				?? Container?.BackgroundColor
 				?? Color.Black;
-			set => SetProperty(ref _backgroundColorValue, (Color?)value);
+			set => SetAppearance(ref _backgroundColorValue, (Color?)value);
 		}
 
 		/// <inheritdoc/>
@@ -162,7 +163,7 @@ namespace SharpConsoleUI.Controls
 				?? Container?.GetConsoleWindowSystem?.Theme?.ToolbarForegroundColor
 				?? Container?.ForegroundColor
 				?? Color.White;
-			set => SetProperty(ref _foregroundColorValue, (Color?)value);
+			set => SetAppearance(ref _foregroundColorValue, (Color?)value);
 		}
 
 		/// <inheritdoc/>
@@ -186,7 +187,13 @@ namespace SharpConsoleUI.Controls
 		public bool IsEnabled
 		{
 			get => _isEnabled;
-			set => SetProperty(ref _isEnabled, value);
+			set
+			{
+				if (!SetAppearance(ref _isEnabled, value) || value) return;
+				// A disabled toolbar gets no mouse events, so it would never hear that the mouse left.
+				var nowhere = new Point(-1, -1);
+				_hover.Leave(new MouseEventArgs([MouseFlags.MouseLeave], nowhere, nowhere, nowhere));
+			}
 		}
 
 		/// <summary>
@@ -253,7 +260,7 @@ namespace SharpConsoleUI.Controls
 		public Color? AboveLineColor
 		{
 			get => _aboveLineColor;
-			set => SetProperty(ref _aboveLineColor, value);
+			set => SetAppearance(ref _aboveLineColor, value);
 		}
 
 		/// <summary>
@@ -262,7 +269,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BelowLineColor
 		{
 			get => _belowLineColor;
-			set => SetProperty(ref _belowLineColor, value);
+			set => SetAppearance(ref _belowLineColor, value);
 		}
 
 		/// <summary>
@@ -332,6 +339,7 @@ namespace SharpConsoleUI.Controls
 				ControlRemoval.Release(item);
 			}
 			_focusedItem = null;
+			_hover.Forget();
 			SavedFocus = null;
 			Invalidate(Invalidation.Relayout);
 		}
@@ -475,8 +483,10 @@ namespace SharpConsoleUI.Controls
 				return true;
 			}
 
-			// Find which item was clicked
-			var (item, itemBounds) = GetItemAtPosition(args.Position);
+			var (item, itemBounds) = args.HasFlag(MouseFlags.MouseLeave) ? (null, default) : GetItemAtPosition(args.Position);
+			_hover.MoveTo(item == null ? [] : [new HoverPath.Step(item, new Point(itemBounds.X, itemBounds.Y))], args);
+			if (args.HasAnyFlag(MouseFlags.MouseEnter, MouseFlags.MouseLeave))
+				return item != null;
 
 			if (item != null)
 			{
@@ -528,6 +538,7 @@ namespace SharpConsoleUI.Controls
 			{
 				this.ReleaseFocusFrom(item);
 				item.Container = null;
+				_hover.Forget(item);
 				if (_focusedItem == item as IInteractiveControl)
 				{
 					_focusedItem = null;

@@ -526,6 +526,11 @@ namespace SharpConsoleUI.Configuration
 		/// </summary>
 		public const int NavigationViewItemOverhead = 4;
 
+		/// <summary>
+		/// Columns of a navigation header row beside its text: the two spaces in front of it.
+		/// </summary>
+		public const int NavigationViewHeaderOverhead = 2;
+
 		#region CollapsiblePanel
 
 		/// <summary>Default indicator shown on a CollapsiblePanel header when expanded (U+25BE, narrow ▾).</summary>
@@ -1314,8 +1319,26 @@ namespace SharpConsoleUI.Configuration
 
 		#endregion
 
+		/// <summary>How much lighter the current line of an editor is on a dark background.</summary>
+		public const double CurrentLineTintOnDark = 0.12;
+
+		/// <summary>How much lighter the current line of an editor is on a light background.</summary>
+		public const double CurrentLineTintOnLight = 0.45;
+
+		/// <summary>How much darker the current line of an editor is where the background is nearly white.</summary>
+		public const double CurrentLineShadeOnWhite = 0.06;
+
+		/// <summary>The contrast from which a lighter line can be seen on a light background.</summary>
+		public const double CurrentLineVisibleContrast = 1.1;
+
+		/// <summary>How many pairs of palette and background keep their code colors. A program has a handful.</summary>
+		public const int SyntaxSurfaceCacheSize = 32;
+
 		/// <summary>Minimum luminance gap between syntax colours and the code background.</summary>
 		public const double SyntaxMinimumContrastGap = 80.0;
+
+		/// <summary>Minimum contrast ratio of a syntax color from the theme to what it is drawn on. The WCAG value for text.</summary>
+		public const double SyntaxMinimumContrastRatio = 4.5;
 
 		/// <summary>Milliseconds a single line may spend in the TextMate tokenizer before it gives up.</summary>
 		public const int SyntaxTokenizeTimeoutMs = 500;
@@ -1621,5 +1644,43 @@ namespace SharpConsoleUI.Configuration
 		/// <summary>The gap between dashes along a pixel gridline.</summary>
 		public const int ChartGridlineDashGap = 2;
 
+		/// <summary>The widest a command palette gets, with its border.</summary>
+		public const int PaletteMaxWidth = 85;
+
+		/// <summary>The tallest a command palette gets, with its border.</summary>
+		public const int PaletteMaxHeight = 22;
+
+		/// <summary>The least rows of items a command palette has, so that it does not look squeezed with two.</summary>
+		public const int PaletteMinRows = 5;
+
+		/// <summary>Columns left free at each side of a command palette, where there is room.</summary>
+		public const int PaletteSideGap = 2;
+
+		/// <summary>The row a command palette starts at.</summary>
+		public const int PaletteTop = 1;
+
+		/// <summary>How many chosen items a command palette remembers.</summary>
+		public const int PaletteMaxRecent = 10;
+
+		/// <summary>The widest column for the categories in a command palette.</summary>
+		public const int PaletteMaxCategoryWidth = 16;
+
+		/// <summary>The most rows a command palette lists. What matches less well than these is better found by typing on.</summary>
+		public const int PaletteMaxResults = 500;
+
+		/// <summary>How far the secondary text in a command palette fades into its background.</summary>
+		public const double PaletteDimAmount = 0.45;
+
+		/// <summary>The text in the empty box of a command palette.</summary>
+		public const string PalettePlaceholder = "Type to search";
+
+		/// <summary>The close button in a border, as wide as <see cref="LayoutDefaults.TitleButtonWidth"/>.</summary>
+		public const string CloseButtonLabel = " × ";
+
+		/// <summary>How far the strongest and the weakest part of an accent are apart at least; below it is a gray.</summary>
+		public const int PaletteLeastColorful = 60;
+
+		/// <summary>The contrast an accent needs for the matching letters, which are bold and underlined too.</summary>
+		public const double PaletteAccentContrast = 3.0;
 	}
 }
