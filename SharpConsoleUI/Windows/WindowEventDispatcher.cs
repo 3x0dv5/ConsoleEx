@@ -88,6 +88,15 @@ namespace SharpConsoleUI.Windows
 		}
 
 		/// <summary>
+		/// Forgets the control under the last click, because something else is under the pointer now.
+		/// </summary>
+		/// <remarks>
+		/// For a popup that opened or closed. A second click in the same place would otherwise go through the
+		/// popup, to what was there before it.
+		/// </remarks>
+		internal void ForgetClickTarget() => _lastClickTarget = null;
+
+		/// <summary>
 		/// Walks UP the parent chain from <paramref name="origin"/> (exclusive), offering the click to
 		/// each ancestor <see cref="Controls.IMouseAwareControl"/> until one consumes it. Mirrors the
 		/// scroll-event bubbling: a click that the deepest hit-target (or captured control) did not
@@ -222,6 +231,7 @@ namespace SharpConsoleUI.Windows
 			{
 				// Ensure layout is current before processing mouse events
 				UpdateControlLayout();
+				if (TakeClickOutsidePortal(args)) return true;
 
 				// Route drag/release events to the captured control (mouse capture).
 				// This must run before enter/leave tracking to prevent synthetic
@@ -722,10 +732,43 @@ namespace SharpConsoleUI.Windows
 			if (string.IsNullOrEmpty(text)) return;
 			lock (_window._lock)
 			{
+				if (_window._renderer?.KeyPortal is { } portal && PasteIntoPortal(portal, () => text)) return;
+
 				var focused = _window.FocusManager.FocusedControl;
 				if (focused is Controls.IPasteTarget target)
+				{
 					target.Paste(text);
+					RevealFocusRows();
+				}
 			}
+		}
+
+		/// <summary>Copies the window's text selection when the key asks for it. Returns whether it did.</summary>
+		private bool CopySelection(ConsoleKeyInfo key)
+		{
+			if (_window.SelectionManager.HasSelection)
+			{
+				var active = _window.SelectionManager.ActiveSelection;
+				if (active is Controls.ICopyableControl copyable)
+				{
+					if (copyable.CopyEnabled
+						&& key.Key == copyable.CopyKey
+						&& key.Modifiers == copyable.CopyModifiers)
+					{
+						// Breadcrumb the copy so a stall here is named in the watchdog log (issue #42).
+						using var _copyScope = new Core.UiCallbackScope(_window._windowSystem, "Copy: CopySelectionToClipboard");
+						copyable.CopySelectionToClipboard();
+						return true;
+					}
+				}
+				else if (key.Key == ConsoleKey.C && key.Modifiers.HasFlag(ConsoleModifiers.Control))
+				{
+					using var _copyScope = new Core.UiCallbackScope(_window._windowSystem, "Copy: SetText(selection)");
+					Helpers.ClipboardHelper.SetText(_window.SelectionManager.GetSelectedText() ?? string.Empty);
+					return true;
+				}
+			}
+			return false;
 		}
 
 		/// <summary>
@@ -747,6 +790,10 @@ namespace SharpConsoleUI.Windows
 				bool contentKeyHandled = false;
 				bool windowHandled = false;
 
+				// An open portal comes first of all: the window's own handlers would act on a key meant for it.
+				if (_window._renderer?.KeyPortal is { } portal && ProcessPortalInput(portal, key))
+					return true;
+
 				// PreviewKeyPressed fires before any control sees the key.
 				// If a handler marks it handled, skip control processing entirely.
 				bool previewHandled = _window.OnPreviewKeyPressed(key);
@@ -757,28 +804,7 @@ namespace SharpConsoleUI.Windows
 				// (plain text) if any selectable control owns one. Controls implementing
 				// ICopyableControl can customize the key/modifiers or disable the shortcut; other
 				// selectable controls (e.g. MultilineEdit) keep the default Ctrl+C behavior.
-				if (_window.SelectionManager.HasSelection)
-				{
-					var active = _window.SelectionManager.ActiveSelection;
-					if (active is Controls.ICopyableControl copyable)
-					{
-						if (copyable.CopyEnabled
-							&& key.Key == copyable.CopyKey
-							&& key.Modifiers == copyable.CopyModifiers)
-						{
-							// Breadcrumb the copy so a stall here is named in the watchdog log (issue #42).
-							using var _copyScope = new Core.UiCallbackScope(_window._windowSystem, "Copy: CopySelectionToClipboard");
-							copyable.CopySelectionToClipboard();
-							return true;
-						}
-					}
-					else if (key.Key == ConsoleKey.C && key.Modifiers.HasFlag(ConsoleModifiers.Control))
-					{
-						using var _copyScope = new Core.UiCallbackScope(_window._windowSystem, "Copy: SetText(selection)");
-						Helpers.ClipboardHelper.SetText(_window.SelectionManager.GetSelectedText() ?? string.Empty);
-						return true;
-					}
-				}
+				if (CopySelection(key)) return true;
 
 				// Window-level paste: Ctrl+V routes to the focused control if it accepts paste,
 				// reading the clipboard (local-session source). Bracketed paste uses ProcessPaste
@@ -791,6 +817,7 @@ namespace SharpConsoleUI.Windows
 						// stall the UI thread on Ctrl+V (issue #42: the Windows powershell read did exactly that).
 						using var _pasteScope = new Core.UiCallbackScope(_window._windowSystem, "Paste: GetTextWithTimeout+Paste");
 						pasteTarget.Paste(Helpers.ClipboardHelper.GetTextWithTimeout() ?? string.Empty);
+						RevealFocusRows();
 						return true;
 					}
 				}
@@ -831,6 +858,7 @@ namespace SharpConsoleUI.Windows
 					}
 
 					contentKeyHandled = _window.FocusManager.ProcessKey(activeInteractiveContent!, key, reportsRelease);
+					if (contentKeyHandled) RevealFocusRows();
 
 					// Bubble unhandled keys up the visual tree to ancestor containers.
 					// Standard UI framework behavior: events propagate from leaf to root.
@@ -984,12 +1012,14 @@ namespace SharpConsoleUI.Windows
 		/// <returns>True if cursor should be displayed; otherwise false.</returns>
 		public bool HasInteractiveContent(out Point cursorPosition)
 		{
-			if (HasActiveInteractiveContent(out var activeInteractiveContent))
+			bool inPortal = _window._renderer?.KeyPortal?.KeyMode == Controls.PortalKeyMode.All;
+			if (inPortal ? CaretControl != null : HasActiveInteractiveContent(out _))
 			{
-				if (activeInteractiveContent is IWindowControl control)
+				HasActiveInteractiveContent(out var activeInteractiveContent);
+				if ((inPortal ? CaretControl : activeInteractiveContent as IWindowControl) is { } control)
 				{
 					// Use FocusManager as the source of truth for the deepest focused control
-					var focusedControl = _window.FocusManager.FocusedControl as IWindowControl;
+					var focusedControl = CaretControl;
 					if (focusedControl != null)
 					{
 						control = focusedControl;
@@ -1064,6 +1094,24 @@ namespace SharpConsoleUI.Windows
 			var bounds = new LayoutRect(focused.ActualX, focused.ActualY, focused.ActualWidth, focused.ActualHeight);
 			if (bounds.Height > 0 && bounds.Y >= node.AbsoluteBounds.Y && bounds.Bottom <= node.AbsoluteBounds.Bottom)
 				Reveal(node, bounds);
+		}
+
+		/// <summary>
+		/// Scrolls the panels around the focused control, and the window, to the rows its keys are on. Only
+		/// where a part of the control may be out of view, which takes a layout to know.
+		/// </summary>
+		private void RevealFocusRows()
+		{
+			if (_window.FocusManager.FocusedControl is not IWindowControl focused || focused is not Controls.IFocusRows rows) return;
+			if (Helpers.FocusScrollHelper.ScrollerOf(focused) == null && focused.ActualHeight <= _window.ContentHeight) return;
+
+			// The key may have made the control taller
+			_window.EnsureContentReady();
+			if (rows.FocusRows is not { } at || _window.GetLayoutNode(focused) is not { } node) return;
+			Helpers.FocusScrollHelper.RevealRows(node, at.Top, at.Height);
+
+			_window.EnsureContentReady();
+			Reveal(node, new LayoutRect(node.AbsoluteBounds.X, node.AbsoluteBounds.Y + at.Top, node.AbsoluteBounds.Width, at.Height));
 		}
 
 		/// <summary>Scrolls the window to show a rectangle that lies within a node.</summary>

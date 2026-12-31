@@ -35,21 +35,55 @@ namespace SharpConsoleUI.Controls
 	/// </summary>
 	public class LineGraphSeries
 	{
+		private string _name;
+		private Color _lineColor = Color.Cyan1;
+		private ColorGradient? _gradient;
+
 		/// <summary>
 		/// Gets or sets the display name of this series.
 		/// </summary>
-		public string Name { get; set; }
+		public string Name
+		{
+			get => _name;
+			set
+			{
+				if (_name == value) return;
+				_name = value;
+				Graph?.Invalidate(Invalidation.Relayout); // the legend shows it
+			}
+		}
 
 		/// <summary>
 		/// Gets or sets the line color for this series.
 		/// </summary>
-		public Color LineColor { get; set; } = Color.Cyan1;
+		public Color LineColor
+		{
+			get => _lineColor;
+			set
+			{
+				if (_lineColor == value) return;
+				_lineColor = value;
+				Graph?.Invalidate(Invalidation.Repaint);
+			}
+		}
 
 		/// <summary>
 		/// Gets or sets an optional horizontal color gradient for this series.
 		/// When set, color interpolates across the graph width.
 		/// </summary>
-		public ColorGradient? Gradient { get; set; }
+		public ColorGradient? Gradient
+		{
+			get => _gradient;
+			set
+			{
+				if (_gradient == value) return;
+				_gradient = value;
+				Graph?.Invalidate(Invalidation.Repaint);
+			}
+		}
+
+		/// <summary>The graph the series is drawn in, which paints again when its look changes.</summary>
+		internal LineGraphControl? Graph { get; set; }
 
 		/// <summary>
 		/// The data points for this series.
@@ -64,9 +98,9 @@ namespace SharpConsoleUI.Controls
 		/// <param name="gradient">Optional color gradient.</param>
 		public LineGraphSeries(string name, Color lineColor, ColorGradient? gradient = null)
 		{
-			Name = name;
-			LineColor = lineColor;
-			Gradient = gradient;
+			_name = name;
+			_lineColor = lineColor;
+			_gradient = gradient;
 		}
 	}
 
@@ -87,14 +121,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -240,7 +274,7 @@ namespace SharpConsoleUI.Controls
 		public Color? TitleColor
 		{
 			get => _titleColor;
-			set => SetProperty(ref _titleColor, value);
+			set => SetAppearance(ref _titleColor, value);
 		}
 
 		/// <summary>
@@ -276,7 +310,7 @@ namespace SharpConsoleUI.Controls
 		public Color AxisLabelColor
 		{
 			get => _axisLabelColor;
-			set => SetProperty(ref _axisLabelColor, value);
+			set => SetAppearance(ref _axisLabelColor, value);
 		}
 
 		/// <summary>
@@ -303,7 +337,7 @@ namespace SharpConsoleUI.Controls
 		public Color BaselineColor
 		{
 			get => _baselineColor;
-			set => SetProperty(ref _baselineColor, value);
+			set => SetAppearance(ref _baselineColor, value);
 		}
 
 		/// <summary>
@@ -350,7 +384,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BorderColor
 		{
 			get => _borderColor;
-			set => SetProperty(ref _borderColor, value);
+			set => SetAppearance(ref _borderColor, value);
 		}
 
 		/// <summary>
@@ -359,7 +393,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BackgroundColor
 		{
 			get => _backgroundColorValue;
-			set => SetProperty(ref _backgroundColorValue, value);
+			set => SetAppearance(ref _backgroundColorValue, value);
 		}
 
 		/// <summary>
@@ -368,7 +402,7 @@ namespace SharpConsoleUI.Controls
 		public Color? ForegroundColor
 		{
 			get => _foregroundColorValue;
-			set => SetProperty(ref _foregroundColorValue, value);
+			set => SetAppearance(ref _foregroundColorValue, value);
 		}
 
 		/// <summary>
@@ -428,7 +462,7 @@ namespace SharpConsoleUI.Controls
 		public Color HighLabelColor
 		{
 			get => _highLabelColor;
-			set => SetProperty(ref _highLabelColor, value);
+			set => SetAppearance(ref _highLabelColor, value);
 		}
 
 		/// <summary>
@@ -437,7 +471,7 @@ namespace SharpConsoleUI.Controls
 		public Color LowLabelColor
 		{
 			get => _lowLabelColor;
-			set => SetProperty(ref _lowLabelColor, value);
+			set => SetAppearance(ref _lowLabelColor, value);
 		}
 
 		/// <summary>
@@ -556,16 +590,18 @@ namespace SharpConsoleUI.Controls
 		/// <returns>The created series.</returns>
 		public LineGraphSeries AddSeries(string name, Color lineColor, ColorGradient? gradient = null)
 		{
+			LineGraphSeries series;
 			lock (_dataLock)
 			{
 				var existing = _series.Find(s => s.Name == name);
 				if (existing != null)
 					return existing;
 
-				var series = new LineGraphSeries(name, lineColor, gradient);
+				series = new LineGraphSeries(name, lineColor, gradient) { Graph = this };
 				_series.Add(series);
-				return series;
 			}
+			Invalidate(Invalidation.Relayout);
+			return series;
 		}
 
 		/// <summary>
@@ -582,6 +618,7 @@ namespace SharpConsoleUI.Controls
 					return false;
 
 				series.DataPoints.Clear();
+				series.Graph = null;
 				_series.Remove(series);
 			}
 			Invalidate(Invalidation.Relayout);
@@ -748,7 +785,7 @@ namespace SharpConsoleUI.Controls
 			var series = _series.Find(s => s.Name == DEFAULT_SERIES_NAME);
 			if (series == null)
 			{
-				series = new LineGraphSeries(DEFAULT_SERIES_NAME, LineColor);
+				series = new LineGraphSeries(DEFAULT_SERIES_NAME, LineColor) { Graph = this };
 				_series.Add(series);
 			}
 			return series;

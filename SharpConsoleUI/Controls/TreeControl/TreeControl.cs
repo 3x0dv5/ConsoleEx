@@ -44,7 +44,7 @@ namespace SharpConsoleUI.Controls
 	/// <summary>
 	/// A hierarchical tree control that displays nodes in a collapsible tree structure with keyboard navigation.
 	/// </summary>
-	public partial class TreeControl : BaseControl, IInteractiveControl, IFocusableControl, IMouseAwareControl, IColorRoleableControl
+	public partial class TreeControl : BaseControl, IFocusRows, IInteractiveControl, IFocusableControl, IMouseAwareControl, IColorRoleableControl
 	{
 
 		#region ColorRole
@@ -57,14 +57,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -115,6 +115,7 @@ namespace SharpConsoleUI.Controls
 		// Mouse interaction state
 		private int _hoveredIndex = -1;
 		private bool _hoverEnabled = true;
+		private int? _maxVisibleItems;
 		private bool _selectOnRightClick = false;
 		private TreeNode? _lastRightClickedNode;
 		private readonly object _clickLock = new object();
@@ -174,7 +175,7 @@ namespace SharpConsoleUI.Controls
 		public Color? BackgroundColor
 		{
 			get => _backgroundColorValue;
-			set => SetProperty(ref _backgroundColorValue, (Color?)value);
+			set => SetAppearance(ref _backgroundColorValue, (Color?)value);
 		}
 
 		/// <summary>
@@ -183,7 +184,7 @@ namespace SharpConsoleUI.Controls
 		public Color ForegroundColor
 		{
 			get => _foregroundColorValue ?? Container?.GetConsoleWindowSystem?.Theme?.WindowForegroundColor ?? Color.White;
-			set => SetProperty(ref _foregroundColorValue, (Color?)value);
+			set => SetAppearance(ref _foregroundColorValue, (Color?)value);
 		}
 
 		/// <summary>
@@ -217,7 +218,7 @@ namespace SharpConsoleUI.Controls
 		public Color? HighlightBackgroundColor
 		{
 			get => _highlightBackgroundColorValue;
-			set => SetProperty(ref _highlightBackgroundColorValue, (Color?)value);
+			set => SetAppearance(ref _highlightBackgroundColorValue, (Color?)value);
 		}
 
 		/// <summary>
@@ -228,7 +229,7 @@ namespace SharpConsoleUI.Controls
 			get => _highlightForegroundColorValue
 				?? ColorResolver.ColorRoleTextOnBackground(ColorRole, Container, Outline, mode: ColorRoleMode)
 				?? Color.White;
-			set => SetProperty(ref _highlightForegroundColorValue, (Color?)value);
+			set => SetAppearance(ref _highlightForegroundColorValue, (Color?)value);
 		}
 
 		/// <summary>
@@ -246,7 +247,7 @@ namespace SharpConsoleUI.Controls
 		public bool IsEnabled
 		{
 			get => _isEnabled;
-			set => SetProperty(ref _isEnabled, value);
+			set => SetAppearance(ref _isEnabled, value);
 		}
 
 		/// <summary>
@@ -271,7 +272,11 @@ namespace SharpConsoleUI.Controls
 		/// Gets or sets the maximum number of items to display at once.
 		/// If null, shows as many as will fit in available height.
 		/// </summary>
-		public int? MaxVisibleItems { get; set; }
+		public int? MaxVisibleItems
+		{
+			get => _maxVisibleItems;
+			set => SetProperty(ref _maxVisibleItems, value);
+		}
 
 		/// <summary>
 		/// Gets or sets whether a right-click selects the node under the mouse cursor

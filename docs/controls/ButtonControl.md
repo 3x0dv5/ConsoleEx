@@ -22,6 +22,8 @@ ButtonControl is a clickable button that responds to keyboard (Space/Enter) and 
 | `PointerShape` | `PointerShape?` | `null` | Inherit the parent pointer or choose one for the button face |
 | `BackgroundColor` | `Color?` | `null` | Background color (uses theme if null) |
 | `ForegroundColor` | `Color?` | `null` | Text color (uses theme if null) |
+| `HoverBackgroundColor` | `Color?` | `null` | Background color under the mouse (automatic if null) |
+| `HoverForegroundColor` | `Color?` | `null` | Text color under the mouse (automatic if null) |
 | `HasFocus` | `bool` | `false` | Whether button has keyboard focus |
 | `CanReceiveFocus` | `bool` | `true` | Whether button can receive focus |
 
@@ -111,16 +113,27 @@ the key to move to **Secondary** without clicking either button.
 Hover requires a terminal that reports mouse movement. Set `button.HoverEnabled = false`
 to turn off the highlight. Press feedback, focus and click events still work.
 
-Set `button.PointerShape = PointerShape.Hand` to show a hand over the button face
-in terminals that support [mouse pointer shapes](../DRIVERS.md#mouse-pointer-shapes).
-Margins retain the parent pointer. This works independently of `HoverEnabled`.
+One button can have its own hover colours, which win over the theme and the colour role:
+
+```csharp
+var button = Controls.Button("Delete")
+    .WithHoverColors(Color.White, Color.DarkRed)
+    .Build();
+```
+
+With only a background set, the text is adjusted to stay readable on it.
 
 Themes can set `ButtonHoverBackgroundColor` and `ButtonHoverForegroundColor`
 independently. Both default to `null`. With no fill override, the button mixes its
 background 22% toward its text colour. A transparent button uses the container
 background for this mix and returns to transparency when the mouse leaves.
 With no text override, the button adjusts the label for contrast against the
-hover fill. Buttons with a non-default `ColorRole` always use the automatic colours.
+hover fill. Buttons with a non-default `ColorRole` don't use the
+theme's hover colours.
+
+Set `button.PointerShape = PointerShape.Hand` to show a hand over the button face
+in terminals that support [mouse pointer shapes](../DRIVERS.md#mouse-pointer-shapes).
+Margins retain the parent pointer. This works independently of `HoverEnabled`.
 
 If a click starts and ends between frames, the button briefly shows the pressed
 colours without delaying the click handler. Mouse feedback works independently of

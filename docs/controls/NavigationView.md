@@ -50,7 +50,7 @@ NavigationView supports **headers**, **sub-items**, and **separators** in additi
 | Type | Selectable | Description |
 |------|-----------|-------------|
 | `Item` | Yes | Regular selectable navigation item (default) |
-| `Header` | No | Non-selectable group header with collapse/expand |
+| `Header` | By keys only | Group header with collapse/expand, not a page |
 | `Separator` | No | Visual divider line |
 
 ## Properties
@@ -87,6 +87,7 @@ NavigationView supports **headers**, **sub-items**, and **separators** in additi
 | `ContentBorderColor` | `Color?` | `null` | Border color for the content panel |
 | `ContentBackgroundColor` | `Color?` | `null` | Background color for the content panel |
 | `ContentPadding` | `Padding` | `(1,0,1,0)` | Padding inside the content panel |
+| `ContentMargin` | `Margin` | `(0,0,0,0)` | Space around the whole content side: header, toolbar and content |
 | `ShowContentHeader` | `bool` | `true` | Whether to show the title + subtitle header |
 
 ### Selection
@@ -111,7 +112,7 @@ NavigationView supports **headers**, **sub-items**, and **separators** in additi
 |-------|-----------|-------------|
 | `SelectedItemChanging` | `NavigationItemChangingEventArgs` | Raised before selection changes (cancelable) |
 | `SelectedItemChanged` | `NavigationItemChangedEventArgs` | Raised after selection has changed |
-| `ItemInvoked` | `NavigationItemChangedEventArgs` | Raised when Enter/Space is pressed on the selected item |
+| `ItemInvoked` | `NavigationItemChangedEventArgs` | Raised when Enter or Space is pressed on the selected item, or an item is double-clicked |
 | `DisplayModeChanged` | `NavigationViewDisplayMode` | Raised when the resolved display mode changes |
 | `GotFocus` | `EventArgs` | Raised when the control receives focus |
 | `LostFocus` | `EventArgs` | Raised when the control loses focus |
@@ -284,20 +285,23 @@ window.AddControl(nav);
 
 | Input | Action |
 |-------|--------|
-| **Up / Down** | Move selection between nav items (skips headers, separators, collapsed children) |
-| **Home / End** | Jump to first / last enabled visible nav item |
-| **Enter / Space** | Invoke the selected item; on a header, toggles expand/collapse |
-| **Right** | On a collapsed header, expand it; otherwise move focus to content panel |
-| **Left** | On a sub-item, collapse its parent header; in content panel, return to nav pane |
+| **Up / Down** | Move the selection over items and group headers (separators and entries of closed groups are skipped) |
+| **Home / End** | Jump to the first / last visible entry |
+| **Enter / Space** | Invoke the selected item; on a group header, open or close it |
+| **Right** | On a closed group, open it; on an open one, go to its first item |
+| **Left** | On an item in a group, go to its header; on an open group, close it; in the content panel, return to the nav pane |
 | **Tab** | Move focus from nav pane to content panel |
 | **Shift+Tab** | Move focus from content panel back to nav pane |
-| **Mouse Click** | Click a nav item to select it; click a header to toggle expand/collapse |
-| **Mouse Wheel** | Scroll within the content panel |
-| **≡ Click** (Compact) | Click the hamburger at the top of the compact nav column to open the full nav as a portal overlay |
-| **≡ Click** (Minimal) | Click the hamburger character in the content header to open the nav portal overlay |
-| **Click outside portal** | Dismisses the navigation portal overlay |
+| **Mouse Click** | Click a nav item to select it; click a header to open or close its group |
+| **Mouse Wheel** | Scroll the pane or the content panel under the mouse |
+| **≡ Click** (Compact) | Click the hamburger at the top of the compact nav column to open the full nav as a popup |
+| **≡ Click** (Minimal) | Click the hamburger character in the content header to open the popup |
 
-NavigationView uses a **two-zone focus model**: the nav pane and the content panel are separate focus zones. When the control first receives focus, the nav pane is active — use arrow keys to browse items, then Right or Tab to move into the content panel. Left or Shift+Tab returns focus to the nav pane.
+In the popup the arrows move, **Enter** or a click chooses, **Left / Right** close and open a group, and **Escape**, **Tab**, the `≡` or a click outside closes it. Nothing is selected before you choose.
+
+A group header is a stop for the keys, not a page: the page and its title stay while the selection is on it. Closing the group of the current page does not change the page either. The header is highlighted in place of the hidden item, and no selection event is raised.
+
+NavigationView uses a **two-zone focus model**: the nav pane and the content panel are separate focus zones. When the control first receives focus, the nav pane is active: use arrow keys to browse items, then Tab to move into the content panel. Left or Shift+Tab returns focus to the nav pane.
 
 ## Architecture
 
@@ -482,6 +486,7 @@ if (!header.IsExpanded)
 | | `WithContentBorderColor(Color)` | Set content panel border color |
 | | `WithContentBackground(Color)` | Set content panel background |
 | | `WithContentPadding(l, t, r, b)` | Set content panel padding |
+| | `WithContentMargin(l, t, r, b)` | Set the space around the header and the content |
 | | `WithContentHeader(bool)` | Show/hide content header |
 | **Events** | `OnSelectedItemChanged(handler)` | Attach changed event handler |
 | | `OnSelectedItemChanging(handler)` | Attach changing event handler |

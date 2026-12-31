@@ -33,14 +33,14 @@ public partial class MenuControl : BaseControl, IInteractiveControl, IFocusableC
 	public ColorRole ColorRole
 	{
 		get => _role;
-		set => SetProperty(ref _role, value);
+		set => SetAppearance(ref _role, value);
 	}
 
 	/// <inheritdoc/>
 	public ThemeMode? ColorRoleMode
 	{
 		get => _colorRoleMode;
-		set => SetProperty(ref _colorRoleMode, value);
+		set => SetAppearance(ref _colorRoleMode, value);
 	}
 
 	/// <inheritdoc/>
@@ -67,19 +67,11 @@ public partial class MenuControl : BaseControl, IInteractiveControl, IFocusableC
 	private MenuItem? _focusedItem;              // Keyboard focus
 	private MenuItem? _hoveredItem;              // Mouse hover
 	private MenuItem? _pressedItem;              // Mouse pressed (visual feedback)
-	private MenuItem? _itemClosedByPress;        // Open item the current press closed, so its release must not reopen it
+	private MenuItem? _openedByPress;            // Bar item the current press opened, so its release must not close it
 	private readonly List<MenuDropdown> _openDropdowns = new();
 	private readonly Dictionary<MenuDropdown, LayoutNode> _dropdownPortals = new();
-	private DateTime _hoverStartTime = DateTime.MinValue;
-	private MenuItem? _pendingSubmenuItem;         // Item awaiting hover delay to open submenu
-	private MenuItem? _pendingSwitchItem;          // Top-level item pending switch
-	private DateTime _switchStartTime;             // When the switch was initiated
-	private MenuDropdown? _pendingCloseDropdown;   // Dropdown awaiting delayed sibling close
-
-
 
 	// Mouse behavior constants (values in Configuration.ControlDefaults)
-	private const int SubmenuHoverDelayMs = Configuration.ControlDefaults.MenuSubmenuHoverDelayMs;
 	private const int MaxDropdownHeight = Configuration.ControlDefaults.MenuMaxDropdownHeight;
 
 	// Cached layout data
@@ -321,7 +313,7 @@ public partial class MenuControl : BaseControl, IInteractiveControl, IFocusableC
 	public bool IsEnabled
 	{
 		get => _enabled;
-		set { _enabled = value; OnPropertyChanged(); Invalidate(Invalidation.Relayout); }
+		set => SetAppearance(ref _enabled, value);
 	}
 
 	/// <inheritdoc/>
@@ -487,27 +479,16 @@ public partial class MenuControl : BaseControl, IInteractiveControl, IFocusableC
 	/// </summary>
 	public void CloseAllMenus()
 	{
-		var host = GetPortalHost();
+		if (!_inUse && _openDropdowns.Count == 0) return;
 
-		StopWatchingWindow();
+		_inUse = false;
+		StopWatching();
+		CloseDropdowns();
 
-		foreach (var dropdown in _openDropdowns)
-		{
-			if (dropdown.ParentItem != null)
-				dropdown.ParentItem.IsOpen = false;
-
-			// Remove portal if it exists
-			if (_dropdownPortals.TryGetValue(dropdown, out var portalNode) && host != null)
-			{
-				host.RemovePortal(this, portalNode);
-			}
-		}
-
-		_openDropdowns.Clear();
-		_dropdownPortals.Clear();
-
-		// Clear hover state - dropdown items are no longer visible
+		// Dropdown items are no longer visible
 		_hoveredItem = null;
+		_pressedItem = null;
+		_openedByPress = null;
 
 		Invalidate(Invalidation.Relayout);
 	}

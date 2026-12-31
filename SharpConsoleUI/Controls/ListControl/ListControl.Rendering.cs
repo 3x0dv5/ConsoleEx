@@ -219,13 +219,12 @@ namespace SharpConsoleUI.Controls
 			_calculatedMaxVisibleItems = effectiveMaxVisibleItems;
 
 			int itemsHeight = 0;
-			int itemsToShow = Math.Min(effectiveMaxVisibleItems, measureSnapshot.Count - scrollOffset);
-			for (int i = 0; i < itemsToShow; i++)
-			{
-				int itemIndex = i + scrollOffset;
-				if (itemIndex < measureSnapshot.Count)
-					itemsHeight += measureSnapshot[itemIndex].Lines.Count;
-			}
+			// The last page is full, also where the container shows less of the list than this and it could be
+			// scrolled past that. Otherwise the list would get shorter by scrolling it.
+			int itemsToShow = Math.Min(effectiveMaxVisibleItems, measureSnapshot.Count);
+			int firstItem = Math.Clamp(scrollOffset, 0, measureSnapshot.Count - itemsToShow);
+			for (int i = firstItem; i < firstItem + itemsToShow; i++)
+				itemsHeight += measureSnapshot[i].Lines.Count;
 
 			int height = titleHeight + itemsHeight + Margin.Top + Margin.Bottom;
 
@@ -263,7 +262,7 @@ namespace SharpConsoleUI.Controls
 				backgroundColor = ColorResolver.ResolveButtonDisabledBackground(null, Container);
 				foregroundColor = ColorResolver.ResolveButtonDisabledForeground(null, Container, Color.DarkSlateGray1);
 			}
-			else if (HasFocus)
+			else if (LooksFocused)
 			{
 				// Focus must NOT flood the whole list with an accent (the old behavior borrowed the
 				// button-focused background, painting every row blue). The list surface stays the list
@@ -379,7 +378,7 @@ namespace SharpConsoleUI.Controls
 						string lineText = itemLines[lineIndex];
 						if (lineIndex == 0 && _itemFormatter != null)
 						{
-							lineText = _itemFormatter(items[itemIndex], itemIndex == selectedIndex, HasFocus);
+							lineText = _itemFormatter(items[itemIndex], itemIndex == selectedIndex, LooksFocused);
 						}
 
 						// Truncate if necessary
@@ -416,7 +415,7 @@ namespace SharpConsoleUI.Controls
 							itemBg = Container?.GetConsoleWindowSystem?.Theme?.ListDisabledBackgroundColor ?? Color.Grey;
 							itemFg = Container?.GetConsoleWindowSystem?.Theme?.ListDisabledForegroundColor ?? Color.DarkSlateGray1;
 						}
-						else if (isHovered && _hoverHighlightsItems && HasFocus)
+						else if (isHovered && _hoverHighlightsItems && LooksFocused)
 						{
 							if (roleFill != null)
 							{
@@ -431,14 +430,14 @@ namespace SharpConsoleUI.Controls
 								itemFg = theme?.ListHoverForegroundColor ?? HighlightForegroundColor;
 							}
 						}
-						else if (_isSelectable && itemIndex == selectedIndex && HasFocus)
+						else if (_isSelectable && itemIndex == selectedIndex && LooksFocused)
 						{
 							// Full-strength selection (HighlightBackgroundColor/ForegroundColor already
 							// resolve to the role fill + readable text when a role is set).
 							itemBg = HighlightBackgroundColor;
 							itemFg = HighlightForegroundColor;
 						}
-						else if (_isSelectable && itemIndex == selectedIndex && !HasFocus)
+						else if (_isSelectable && itemIndex == selectedIndex && !LooksFocused)
 						{
 							if (roleFill != null)
 							{

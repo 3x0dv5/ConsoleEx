@@ -93,7 +93,7 @@ public class Program
 				TopPanelConfig: panel => panel
 					.Left(Elements.StatusText("[bold]SharpConsoleUI Demo[/]"))
 					.Left(Elements.Separator())
-					.Left(Elements.StatusText("[dim]Ctrl+L: Launcher[/]"))
+					.Left(Elements.StatusText("[dim]Ctrl+L: Launcher  Ctrl+P: Find a page[/]"))
 					.Right(Elements.Performance()),
 				BottomPanelConfig: panel => panel
 					.Left(Elements.StartMenu()
@@ -164,6 +164,16 @@ public class Program
 				windowSystem.ThemeStateService.SwitchTheme(args[i + 1]);
 		}
 
+		// Rounded borders and compact title buttons for every window, in one place. For a single
+		// window, use .WithBorderStyle(BorderStyle.Rounded).WithCompactCaptionButtons() on its builder.
+		windowSystem.WindowStateService.WindowCreated += (_, e) =>
+		{
+			e.Window.UseCompactCaptionButtons = true;
+			bool isLined = e.Window.BorderStyle is BorderStyle.DoubleLine or BorderStyle.Single;
+			if (isLined && e.Window.Name != BorderStyleWindow.SampleName)
+				e.Window.BorderStyle = BorderStyle.Rounded;
+		};
+
 		LauncherWindow.Create(windowSystem);
 
 		// --demo is applied after the launcher exists, because it opens a window on top of it.
@@ -194,8 +204,13 @@ public class Program
 		// Ctrl+L global shortcut
 		windowSystem.RegisterGlobalShortcut(ConsoleModifiers.Control, ConsoleKey.L, OpenLauncher);
 
-		// Start menu action
+		// Ctrl+P finds a page from anywhere, and closes the palette when it is open
+		var palette = DemoPalette.Create(windowSystem, OpenLauncher);
+		windowSystem.RegisterGlobalShortcut(ConsoleModifiers.Control, ConsoleKey.P, () => palette.Toggle(windowSystem));
+
+		// Start menu actions
 		var startMenu = windowSystem.BottomPanel!.FindElement<StartMenuElement>("startmenu")!;
 		startMenu.RegisterAction("Launcher", OpenLauncher, order: 0);
+		startMenu.RegisterAction("Find a page", () => palette.Open(windowSystem), order: 1);
 	}
 }

@@ -33,14 +33,14 @@ namespace SharpConsoleUI.Controls
 		public ColorRole ColorRole
 		{
 			get => _role;
-			set => SetProperty(ref _role, value);
+			set => SetAppearance(ref _role, value);
 		}
 
 		/// <inheritdoc/>
 		public ThemeMode? ColorRoleMode
 		{
 			get => _colorRoleMode;
-			set => SetProperty(ref _colorRoleMode, value);
+			set => SetAppearance(ref _colorRoleMode, value);
 		}
 
 		/// <inheritdoc/>
@@ -74,7 +74,7 @@ namespace SharpConsoleUI.Controls
 		}
 
 		/// <inheritdoc/>
-		public override int? ContentWidth => (Width ?? 80) + Margin.Left + Margin.Right;
+		public override int? ContentWidth => Width.HasValue ? Width.Value + Margin.Left + Margin.Right : null;
 
 		/// <summary>
 		/// Gets or sets the color of the rule line.
@@ -82,7 +82,7 @@ namespace SharpConsoleUI.Controls
 		public Color? Color
 		{
 			get => _color;
-			set => SetProperty(ref _color, value);
+			set => SetAppearance(ref _color, value);
 		}
 
 		/// <summary>

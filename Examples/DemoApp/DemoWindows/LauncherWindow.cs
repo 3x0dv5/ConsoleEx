@@ -19,7 +19,9 @@ public static class LauncherWindow
 			// Content border/background left unset so they follow the active theme (the theme switcher
 			// recolors them).
 			.WithContentPadding(1, 0, 1, 0)
+			.WithContentMargin(1, 0, 0, 0)
 			.AddHeader("Layout & Windows", Color.Cyan1, header => header
+				.AddItem("Control Board", subtitle: "Many controls in one window, all of them live", content: MakeInfoPanel("Control Board"))
 				.AddItem("Border Styles", subtitle: "Explore window border styles", content: MakeInfoPanel("Border Styles"))
 				.AddItem("IDE Layout", subtitle: "IDE-like application UI", content: MakeInfoPanel("IDE Layout"))
 				.AddItem("File Explorer", subtitle: "Filesystem browser", content: MakeInfoPanel("File Explorer"))
@@ -36,9 +38,13 @@ public static class LauncherWindow
 			.AddHeader("Controls", Color.Green, header => header
 				.AddItem("Prompt Control", subtitle: "Readline editing, history, completion, clipboard",
 					content: MakeInfoPanel("Prompt Control"))
+				.AddItem("Buttons", subtitle: "Borders, colors, hover and press, work after a click", content: MakeInfoPanel("Buttons"))
+				.AddItem("Mouse Pointer", subtitle: "A hand, a text cursor or arrows, per control", content: MakeInfoPanel("Mouse Pointer"))
 				.AddItem("Interactive Demo", subtitle: "Real-time key press handling", content: MakeInfoPanel("Interactive Demo"))
 				.AddItem("Dropdown", subtitle: "Cascading dropdowns", content: MakeInfoPanel("Dropdown"))
 				.AddItem("List View", subtitle: "NuGet-style package browser", content: MakeInfoPanel("List View"))
+				.AddItem("Command Palette", subtitle: "Find a command and run it: ranking, sources, previews", content: MakeInfoPanel("Command Palette"))
+				.AddItem("Portals", subtitle: "Popups in a window or on the desktop, and the keys they take", content: MakeInfoPanel("Portals"))
 				.AddItem("Disabled States", subtitle: "Enabled vs. disabled controls — compare theme rendering", content: MakeInfoPanel("Disabled States"))
 				.AddItem("Control Roles", subtitle: "Semantic roles (Danger/Success…) — solid & outline, per theme", content: MakeInfoPanel("Control Roles"))
 					.AddItem("Chat Transcript", subtitle: "Agent chat - role styles, streaming, collapsible tool msgs, gradient/alpha/animation", content: MakeInfoPanel("Chat Transcript"))
@@ -99,6 +105,12 @@ public static class LauncherWindow
 			.Fill()
 			.Build();
 
+		Pages = nav.Items.Where(item => item.ItemType == NavigationItemType.Item)
+			.Select(item => new DemoPage(item.Text, item.ParentHeader?.Text, item.Subtitle)).ToList();
+
+		// An empty line between the header and the content
+		nav.ContentPanel.Margin = new Margin(0, 1, 0, 0);
+
 		// Launch demo on Enter/Space
 		nav.ItemInvoked += (sender, args) =>
 		{
@@ -120,7 +132,7 @@ public static class LauncherWindow
 
 		themeDropdown.SelectedIndexChanged += (_, idx) =>
 		{
-			if (idx >= 0 && idx < themeNames.Count)
+			if (idx >= 0 && idx < themeNames.Count && themeNames[idx] != ws.Theme.Name)
 				ws.ThemeStateService.SwitchTheme(themeNames[idx]);
 		};
 
@@ -130,6 +142,15 @@ public static class LauncherWindow
 			.AtPosition(0, 0)
 			.AddControl(nav)
 			.BuildAndShow();
+
+		// The palette can switch the theme too
+		void ShowTheme(object? sender, SharpConsoleUI.Core.ThemeChangedEventArgs e) => ws.EnqueueOnUIThread(() =>
+		{
+			int current = themeNames.ToList().IndexOf(ws.Theme.Name);
+			if (current >= 0) themeDropdown.SelectedIndex = current;
+		});
+		ws.ThemeStateService.ThemeChanged += ShowTheme;
+		window.OnClosed += (_, _) => ws.ThemeStateService.ThemeChanged -= ShowTheme;
 
 		// Background gradient is derived from the active theme (see DemoTheme) and re-baked on
 		// ThemeChanged, so the theme switcher recolors the whole launcher — subtle depth on dark
@@ -239,6 +260,12 @@ public static class LauncherWindow
 		};
 	}
 
+	/// <summary>A page of the launcher.</summary>
+	internal sealed record DemoPage(string Name, string? Group, string? Description);
+
+	/// <summary>The pages the launcher lists, for the palette.</summary>
+	internal static IReadOnlyList<DemoPage> Pages { get; private set; } = Array.Empty<DemoPage>();
+
 	/// <summary>Launches a demo window by its launcher name (used by the <c>--demo</c> command-line arg).</summary>
 	public static void LaunchByName(ConsoleWindowSystem ws, string demoName) => LaunchDemo(ws, demoName);
 
@@ -246,6 +273,7 @@ public static class LauncherWindow
 	{
 		_ = demoName switch
 		{
+			"Control Board" => ControlBoardWindow.Create(ws),
 			"Border Styles" => BorderStyleWindow.Create(ws),
 			"IDE Layout" => IdeLayoutWindow.Create(ws),
 			"File Explorer" => FileExplorerWindow.Create(ws),
@@ -258,9 +286,13 @@ public static class LauncherWindow
 			"Horizontal Splitter" => HorizontalSplitterDemoWindow.Create(ws),
 			"Status Bar" => StatusBarDemoWindow.Create(ws),
 			"Prompt Control" => PromptDemoWindow.Create(ws),
+			"Buttons" => ButtonsDemoWindow.Create(ws),
+			"Mouse Pointer" => MousePointerDemoWindow.Create(ws),
 			"Interactive Demo" => InteractiveWindow.Create(ws),
 			"Dropdown" => DropdownWindow.Create(ws),
 			"List View" => ListViewWindow.Create(ws),
+			"Command Palette" => CommandPaletteWindow.Create(ws),
+			"Portals" => PortalsWindow.Create(ws),
 			"Disabled States" => DisabledStatesWindow.Create(ws),
 			"Control Roles" => ControlRolesWindow.Create(ws),
 			"Chat Transcript" => ChatTranscriptDemoWindow.Create(ws),
@@ -349,6 +381,22 @@ public static class LauncherWindow
 				"[dim]Why it matters:[/]",
 				"  - One container does both, so no separate",
 				"    dock-panel control is needed",
+			},
+			"Control Board" => new List<string>
+			{
+				"[bold]Control Board[/]",
+				"",
+				"The common controls in one window. Try them: everything here works.",
+				"",
+				"[dim]Shows:[/]",
+				"  - A chart that moves, and a heatmap",
+				"  - A form with a date, a time and a slider",
+				"  - A tree, and an editor with C# highlighting",
+				"  - A picture drawn in pixels",
+				"  - A table with 100,000 rows and a filter",
+				"  - Bars and markup",
+				"",
+				"[dim]Its source is a small example of its own: Examples/ControlBoard[/]"
 			},
 			"Border Styles" => new List<string>
 			{
@@ -515,6 +563,40 @@ public static class LauncherWindow
 				"  - Password masking",
 				"  - Mouse click to cursor",
 				"  - Custom colors and markup prompt",
+			},
+			"Buttons" => new List<string>
+			{
+				"[bold]Buttons[/]",
+				"",
+				"Everything a button can look like and do.",
+				"",
+				"[dim]Shows:[/]",
+				"  - The four borders, and the four alignments",
+				"  - Colors: from the theme, from a role, its own",
+				"  - Under the mouse, pressed, focused, disabled",
+				"  - Work after a click, with the window alive",
+				"  - A click when the key is released",
+				"  - A toolbar",
+				"",
+				"[dim]Controls used:[/]",
+				"  - ButtonControl, ToolbarControl, CheckboxControl",
+				"  - ProgressBarControl",
+			},
+			"Mouse Pointer" => new List<string>
+			{
+				"[bold]Mouse Pointer[/]",
+				"",
+				"Each control can choose the pointer's shape, for",
+				"itself or for a part of it.",
+				"",
+				"[dim]Shows:[/]",
+				"  - Every shape, and a container's shape",
+				"  - Links, menus, dropdowns and tab names",
+				"  - Splitters and table columns while dragging",
+				"  - The window's edges and title buttons",
+				"",
+				"[dim]Needs a terminal with OSC 22, such as kitty,[/]",
+				"[dim]foot, Ghostty or Konsole.[/]",
 			},
 			"Interactive Demo" => new List<string>
 			{
@@ -1211,6 +1293,33 @@ public static class LauncherWindow
 				"[dim]Formats:[/] MP4, MKV, AVI, WebM, MOV, FLV, WMV",
 				"",
 				"[dim]Requires:[/] FFmpeg installed and on system PATH",
+			},
+			"Command Palette" => new List<string>
+			{
+				"[bold underline]Command Palette[/]",
+				"",
+				"One box to find a command and run it.",
+				"",
+				"[bold]Shows:[/]",
+				"  - Ranking and matching letters",
+				"  - Icons, categories, shortcuts, disabled items",
+				"  - Files behind [yellow]/[/], loaded in the background",
+				"  - Themes behind [yellow]#[/], previewed as you move",
+				"  - On the desktop, in a window, in a color role",
+				"  - Waiting for a choice with PickAsync",
+			},
+			"Portals" => new List<string>
+			{
+				"[bold underline]Portals[/]",
+				"",
+				"Popups that a window or the desktop shows above everything else.",
+				"",
+				"[bold]Shows:[/]",
+				"  - The same popup in a window and on the desktop",
+				"  - Which keys it takes: none, first, or all",
+				"  - What closes it, and one that stays",
+				"  - A place that follows the window's size",
+				"  - A completion list under a prompt",
 			},
 			"Disabled States" => new List<string>
 			{

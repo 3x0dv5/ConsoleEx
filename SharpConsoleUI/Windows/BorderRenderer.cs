@@ -176,8 +176,7 @@ namespace SharpConsoleUI.Windows
 				scrollbarChar, borderFg, bg);
 		}
 
-		private bool UseCompactButtons =>
-			_window.UseCompactCaptionButtons && _window.BorderStyle == BorderStyle.Rounded;
+		private bool UseCompactButtons => _window.UseCompactCaptionButtons;
 
 		private bool ShowCloseButton => _window.IsClosable && _window.ShowCloseButton;
 
@@ -196,7 +195,7 @@ namespace SharpConsoleUI.Windows
 			// Each action occupies exactly the same three cells as its mouse target.
 			bool maximized = _window.State == WindowState.Maximized;
 			if (UseCompactButtons)
-				return (" − ", maximized ? " ▣ " : " □ ", " × ");
+				return (" − ", maximized ? " ▣ " : " □ ", Configuration.ControlDefaults.CloseButtonLabel);
 			return ("[_]", maximized ? "[-]" : "[+]", "[X]");
 		}
 
